@@ -1,0 +1,33 @@
+# Model gateway aliases. Workloads only ever see the alias names; swap the backend
+# (Foundry, LiteLLM, vLLM, ...) here without touching agent code.
+aliases:
+  annotator-vlm:
+    backend: azure_foundry
+    base_url: ${FOUNDRY_ENDPOINT}/openai/v1/
+    model: ${FOUNDRY_DEPLOYMENT}
+    auth: entra
+    limits: {tpm: 4500000, rpm: 4500, max_concurrency: 256}
+    price_per_mtok: {input: 0.30, cached_input: 0.006, output: 1.20}
+  judge-llm:
+    backend: azure_foundry
+    base_url: ${FOUNDRY_ENDPOINT}/openai/v1/
+    model: ${FOUNDRY_DEPLOYMENT}
+    auth: entra
+    limits: {tpm: 500000, rpm: 500, max_concurrency: 64}
+    price_per_mtok: {input: 0.30, cached_input: 0.006, output: 1.20}
+  # Zero-cost backend for load and failure tests.
+  mock-vlm:
+    backend: mock
+    model: mock
+    limits: {max_concurrency: 1024}
+    mock: {latency_s: 1.5, explore_steps: 2}
+  # Example: customer LiteLLM or any OpenAI-compatible endpoint.
+  # litellm-vlm:
+  #   backend: openai_compatible
+  #   base_url: ${LITELLM_BASE_URL}/v1/
+  #   model: my-vlm
+  #   auth: api_key
+  #   api_key_env: LITELLM_API_KEY
+budget_usd: ${MODEL_BUDGET_USD:-}
+state_file: ${GATEWAY_STATE_FILE:-}
+max_retries: 3

@@ -1,0 +1,49 @@
+# PoC fallback: the model gateway runs outside the cluster (a machine that already holds an Entra login)
+# and is reached through a chisel reverse tunnel. Workers keep calling http://model-gateway:8000/v1.
+#   kubectl apply -n aap -f deploy/k8s/tunnel.yaml
+#   kubectl port-forward -n aap deploy/model-gateway-tunnel 9000:8080 &
+#   chisel client http://127.0.0.1:9000 R:8000:127.0.0.1:8000     # gateway listening on 127.0.0.1:8000
+# The control port is only reachable through port-forward; the policy admits platform pods on 8000 only.
+# With an in-cluster gateway (cross-tenant Workload Identity, or a customer LiteLLM), point the
+# model-gateway Service at it instead and delete this file's Deployment.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: model-gateway-tunnel
+  labels: &labels {app.kubernetes.io/name: model-gateway-tunnel}
+spec:
+  replicas: 1
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      nodeSelector: {pool: platform}
+      automountServiceAccountToken: false
+      containers:
+        - name: chisel
+          image: docker.io/jpillora/chisel:1.12.0@sha256:e5538d0a8432f53788bf63089d918a4b9979e6df408a2f1aa36575917eacd314
+          args: [server, --host, 0.0.0.0, --port, "8080", --reverse, --keepalive, 25s]
+          ports: [{containerPort: 8080, name: control}, {containerPort: 8000, name: http}]
+          securityContext: {runAsNonRoot: true, runAsUser: 65532, allowPrivilegeEscalation: false,
+                            readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          resources: {requests: {cpu: 500m, memory: 128Mi}, limits: {memory: 512Mi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-gateway
+spec:
+  selector: {app.kubernetes.io/name: model-gateway-tunnel}
+  ports: [{port: 8000, targetPort: http, name: http}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-gateway-tunnel
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: model-gateway-tunnel}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app.kubernetes.io/part-of: aap}}}]
+      ports: [{port: 8000, protocol: TCP}]

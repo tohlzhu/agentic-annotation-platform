@@ -1,0 +1,4 @@
+# helm upgrade --install kuberay kuberay/kuberay-operator --version 1.8.0 -n kuberay-system --create-namespace -f deploy/helm/kuberay-values.yaml
+# (repo: https://kuberay-project.github.io/kuberay-helm/)
+nodeSelector:
+  kubernetes.azure.com/mode: system

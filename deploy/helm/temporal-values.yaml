@@ -1,0 +1,54 @@
+# helm upgrade --install temporal temporal/temporal --version 1.8.0 -n aap -f deploy/helm/temporal-values.yaml
+# Persistence on the CloudNativePG cluster from deploy/k8s/postgres.yaml (databases temporal and
+# temporal_visibility, owned by role aap; credentials from the operator-generated secret pg-app).
+server:
+  nodeSelector: {pool: platform}
+  config:
+    logLevel: "warn,error"
+    persistence:
+      numHistoryShards: 512   # fixed for the life of the cluster
+      datastores:
+        default:
+          sql: &sql
+            pluginName: postgres12_pgx
+            driverName: postgres12_pgx
+            databaseName: temporal
+            connectAddr: pg-rw:5432
+            connectProtocol: tcp
+            user: aap
+            existingSecret: pg-app
+            secretKey: password
+            createDatabase: false   # created by the CNPG Database resources
+            manageSchema: true
+            maxConns: 40
+            maxIdleConns: 40
+            maxConnLifetime: 1h
+        visibility:
+          sql:
+            <<: *sql
+            databaseName: temporal_visibility
+    namespaces:
+      create: true
+      namespace:
+        - name: default
+          retention: 3d
+  # Defaults are sized for small clusters; large batches mostly need more persistence QPS.
+  dynamicConfig:
+    history.persistenceMaxQPS: [{value: 12000}]
+    matching.persistenceMaxQPS: [{value: 12000}]
+    frontend.persistenceMaxQPS: [{value: 12000}]
+    frontend.namespaceRPS: [{value: 10000}]
+    matching.numTaskqueueReadPartitions: [{value: 8}]
+    matching.numTaskqueueWritePartitions: [{value: 8}]
+  history:
+    resources: {requests: {cpu: "1", memory: 2Gi}}
+  matching:
+    resources: {requests: {cpu: 500m, memory: 512Mi}}
+  frontend:
+    resources: {requests: {cpu: 500m, memory: 512Mi}}
+  worker:
+    resources: {requests: {cpu: 100m, memory: 256Mi}}
+admintools:
+  nodeSelector: {pool: platform}
+web:
+  nodeSelector: {pool: platform}

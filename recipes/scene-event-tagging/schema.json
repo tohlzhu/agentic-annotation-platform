@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "scene-event-tagging annotation",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["scene", "events", "corner_case", "summary"],
+  "properties": {
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["weather", "lighting", "road_type", "confidence", "evidence"],
+      "properties": {
+        "weather": {"enum": ["clear", "cloudy", "rain", "snow", "fog", "unknown"]},
+        "lighting": {"enum": ["day", "dusk_dawn", "night", "tunnel", "unknown"]},
+        "road_type": {"enum": ["highway", "urban", "rural", "parking", "unknown"]},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "t_s"],
+            "properties": {
+              "source": {"enum": ["frame", "bev", "signal"]},
+              "camera": {"type": "string", "description": "frame only: camera name"},
+              "t_s": {"type": "number", "minimum": 0, "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"},
+              "end_s": {"type": "number", "minimum": 0, "description": "signal only: window end"}
+            }
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["type", "start_s", "end_s", "confidence", "evidence"],
+        "properties": {
+          "type": {
+            "enum": ["hard_brake", "stop", "start", "turn_left", "turn_right", "lane_change_left",
+                     "lane_change_right", "cut_in", "vru_interaction", "other"]
+          },
+          "start_s": {"type": "number", "minimum": 0},
+          "end_s": {"type": "number", "minimum": 0},
+          "actors": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {"enum": ["car", "truck", "bus", "pedestrian", "cyclist", "motorcycle", "traffic_light", "other"]}
+          },
+          "description": {"type": "string", "maxLength": 200},
+          "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["source", "t_s"],
+              "properties": {
+                "source": {"enum": ["frame", "bev", "signal"]},
+                "camera": {"type": "string", "description": "frame only: camera name"},
+                "t_s": {"type": "number", "minimum": 0, "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"},
+                "end_s": {"type": "number", "minimum": 0, "description": "signal only: window end"}
+              }
+            }
+          }
+        }
+      }
+    },
+    "corner_case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["is_corner_case", "reason"],
+      "properties": {
+        "is_corner_case": {"type": "boolean"},
+        "reason": {"type": "string", "maxLength": 300}
+      }
+    },
+    "summary": {"type": "string", "maxLength": 400}
+  }
+}

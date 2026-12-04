@@ -1,0 +1,170 @@
+# Platform processes: MCP bag tools, Temporal workers per queue, mock model gateway.
+# Rendered with envsubst; only the variables listed in deploy/README.md are substituted:
+#   envsubst '$AAP_IMAGE $AAP_DATA_ROOT $AZURE_STORAGE_ACCOUNT_NAME' < deploy/k8s/aap.yaml | kubectl apply -n aap -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aap-config
+data:
+  AAP_DATA_ROOT: ${AAP_DATA_ROOT}
+  AZURE_STORAGE_ACCOUNT_NAME: ${AZURE_STORAGE_ACCOUNT_NAME}
+  TEMPORAL_ADDRESS: temporal-frontend:7233
+  TEMPORAL_NAMESPACE: default
+  AAP_TOOLS_URL: http://aap-tools:8080/mcp
+  # model-gateway: the real gateway (deploy/k8s/tunnel.yaml); model-gateway-mock for load and chaos tests.
+  MODEL_GATEWAY_BASE_URL: http://model-gateway:8000/v1
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aap-tools
+  labels: &labels {app.kubernetes.io/name: aap-tools, app.kubernetes.io/part-of: aap}
+spec:
+  replicas: 2
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: {<<: *labels, azure.workload.identity/use: "true"}
+    spec:
+      serviceAccountName: aap
+      nodeSelector: {pool: work}
+      tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: tools
+          image: ${AAP_IMAGE}
+          args: [tools, --host, 0.0.0.0, --port, "8080"]
+          ports: [{containerPort: 8080, name: http}]
+          envFrom: [{configMapRef: {name: aap-config}}]
+          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
+          resources: {requests: {cpu: "1", memory: 2Gi}, limits: {memory: 4Gi}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aap-tools
+spec:
+  selector: {app.kubernetes.io/name: aap-tools}
+  ports: [{port: 8080, targetPort: http, name: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aap-worker-agent
+  labels: &labels {app.kubernetes.io/name: aap-worker-agent, app.kubernetes.io/part-of: aap}
+spec:
+  replicas: 2
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: {<<: *labels, azure.workload.identity/use: "true"}
+    spec:
+      serviceAccountName: aap
+      nodeSelector: {pool: work}
+      tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
+      terminationGracePeriodSeconds: 45   # worker drains in-flight activities for up to 30 s
+      containers:
+        - name: worker
+          image: ${AAP_IMAGE}
+          args: [worker, --queues, agent]
+          envFrom: [{configMapRef: {name: aap-config}}]
+          env:
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: pg-app, key: password}}
+            - {name: AAP_PG_DSN, value: "postgresql://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
+            - {name: AAP_ICEBERG_CATALOG_URI, value: "postgresql+psycopg://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
+            - {name: AAP_MAX_ACTIVITIES, value: "200"}
+            - name: MODEL_GATEWAY_API_KEY   # only for gateways that require a key (e.g. a LiteLLM virtual key)
+              valueFrom: {secretKeyRef: {name: model-gateway-key, key: api-key, optional: true}}
+          resources: {requests: {cpu: "1", memory: 2Gi}, limits: {memory: 4Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aap-worker-eval
+  labels: &labels {app.kubernetes.io/name: aap-worker-eval, app.kubernetes.io/part-of: aap}
+spec:
+  replicas: 1
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: {<<: *labels, azure.workload.identity/use: "true"}
+    spec:
+      serviceAccountName: aap
+      nodeSelector: {pool: work}
+      tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: worker
+          image: ${AAP_IMAGE}
+          args: [worker, --queues, eval]
+          envFrom: [{configMapRef: {name: aap-config}}]
+          env:
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: pg-app, key: password}}
+            - {name: AAP_PG_DSN, value: "postgresql://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
+            - {name: AAP_ICEBERG_CATALOG_URI, value: "postgresql+psycopg://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
+            - name: MODEL_GATEWAY_API_KEY   # only for gateways that require a key (e.g. a LiteLLM virtual key)
+              valueFrom: {secretKeyRef: {name: model-gateway-key, key: api-key, optional: true}}
+          resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aap-worker-io
+  labels: &labels {app.kubernetes.io/name: aap-worker-io, app.kubernetes.io/part-of: aap}
+spec:
+  replicas: 1
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: {<<: *labels, azure.workload.identity/use: "true"}
+    spec:
+      serviceAccountName: aap
+      nodeSelector: {pool: work}
+      tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: worker
+          image: ${AAP_IMAGE}
+          args: [worker, --queues, io]
+          envFrom: [{configMapRef: {name: aap-config}}]
+          env:
+            - name: PGPASSWORD
+              valueFrom: {secretKeyRef: {name: pg-app, key: password}}
+            - {name: AAP_PG_DSN, value: "postgresql://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
+            - {name: AAP_ICEBERG_CATALOG_URI, value: "postgresql+psycopg://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
+          resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
+---
+# Zero-cost backend with the same aliases (deploy/gateway/gateway-mock.yaml), for E3 / E5.
+#   kubectl create configmap gateway-mock -n aap --from-file=gateway.yaml=deploy/gateway/gateway-mock.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aap-gateway-mock
+  labels: &labels {app.kubernetes.io/name: aap-gateway-mock, app.kubernetes.io/part-of: aap}
+spec:
+  replicas: 1
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      nodeSelector: {pool: platform}
+      containers:
+        - name: gateway
+          image: ${AAP_IMAGE}
+          args: [gateway, --config, /etc/aap/gateway.yaml, --host, 0.0.0.0, --port, "8000"]
+          ports: [{containerPort: 8000, name: http}]
+          volumeMounts: [{name: config, mountPath: /etc/aap}]
+          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
+          resources: {requests: {cpu: "1", memory: 1Gi}, limits: {memory: 2Gi}}
+      volumes: [{name: config, configMap: {name: gateway-mock}}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-gateway-mock
+spec:
+  selector: {app.kubernetes.io/name: aap-gateway-mock}
+  ports: [{port: 8000, targetPort: http, name: http}]

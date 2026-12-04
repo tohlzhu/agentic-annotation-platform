@@ -1,0 +1,32 @@
+# Annotation recipe: the versioned definition of one agent task (see docs/design.md §5.3).
+# recipe_version = version + "+" + first 8 hex chars of sha256(recipe.yaml, schema, prompt),
+# so any edit produces new workflow ids and results instead of overwriting earlier ones.
+name: scene-event-tagging
+version: 0.1.0
+description: Scene attributes, ego-vehicle driving events and a corner-case flag for one bag.
+model_alias: annotator-vlm
+judge_alias: judge-llm
+tools: [get_bag_overview, get_frames, get_lidar_bev, get_vehicle_signals, get_ego_trajectory]
+# Keyframes attached to the first model turn: first camera in this list that the bag has.
+initial_frames: {cameras: [front_center, front], max_frames: 3, max_side: 800}
+budget:
+  max_steps: 6               # model turns, the last one is forced to submit_annotation
+  max_images: 24             # images attached to the conversation
+  max_input_tokens: 80000    # cumulative prompt tokens per bag; exceeding it forces submission
+  max_output_tokens: 2048    # per model turn
+  retry_extra_steps: 2       # extra turns granted when the evaluator asks for a retry
+output_schema: schema.json
+prompt: prompt.md
+acceptance:
+  min_confidence: 0.6
+  judge_sample_rate: 0.2
+  judge_max_images: 4
+# L2 consistency rules: the signal must satisfy the bound somewhere in [start_s - pad_s, end_s + pad_s].
+rules:
+  pad_s: 1.0
+  events:
+    hard_brake: {signal: accel_long_mps2, min_le: -3.0}
+    stop: {signal: speed_mps, min_le: 0.5}
+    start: {signal: speed_mps, min_le: 0.5}
+    turn_left: {signal: yaw_rate_dps, max_ge: 3.0}
+    turn_right: {signal: yaw_rate_dps, min_le: -3.0}

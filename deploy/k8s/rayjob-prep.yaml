@@ -1,0 +1,46 @@
+# Data preparation on KubeRay: comma2k19 segments -> indexed MCAP bags + manifests/<name>.txt.
+# Segments are fetched by HTTP Range straight from the public zip, so nothing is staged locally.
+#   envsubst '$AAP_IMAGE' < deploy/k8s/rayjob-prep.yaml | kubectl apply -n aap -f -
+# Re-running is idempotent (bags with an index are skipped); delete the RayJob first to re-submit.
+apiVersion: ray.io/v1
+kind: RayJob
+metadata:
+  name: prep-comma
+spec:
+  entrypoint: aap prep --ray --name e1-comma --comma-chunk 1 --comma-limit 150 --workers 12
+  shutdownAfterJobFinishes: true
+  ttlSecondsAfterFinished: 600
+  activeDeadlineSeconds: 3600
+  rayClusterSpec:
+    rayVersion: "2.60.1"
+    headGroupSpec:
+      rayStartParams: {num-cpus: "0"}   # the head only drives; conversions run on workers
+      template:
+        metadata:
+          labels: {app.kubernetes.io/part-of: aap, azure.workload.identity/use: "true"}
+        spec:
+          serviceAccountName: aap
+          nodeSelector: {pool: platform}
+          containers:
+            - name: ray-head
+              image: ${AAP_IMAGE}
+              envFrom: [{configMapRef: {name: aap-config}}]
+              resources: {requests: {cpu: 500m, memory: 3Gi}, limits: {memory: 3Gi}}
+    workerGroupSpecs:
+      - groupName: cpu
+        replicas: 2
+        minReplicas: 2
+        maxReplicas: 2
+        rayStartParams: {}
+        template:
+          metadata:
+            labels: {app.kubernetes.io/part-of: aap, azure.workload.identity/use: "true"}
+          spec:
+            serviceAccountName: aap
+            nodeSelector: {pool: work}
+            tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
+            containers:
+              - name: ray-worker
+                image: ${AAP_IMAGE}
+                envFrom: [{configMapRef: {name: aap-config}}]
+                resources: {requests: {cpu: "6", memory: 20Gi}, limits: {cpu: "6", memory: 20Gi}}

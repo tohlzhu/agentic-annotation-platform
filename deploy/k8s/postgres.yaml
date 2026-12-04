@@ -1,0 +1,47 @@
+# One CloudNativePG cluster for the platform: Temporal persistence + visibility, run ledger, Iceberg catalog.
+# The operator generates the credentials of role aap in secret pg-app (keys username, password, uri, ...).
+#   kubectl apply -n aap -f deploy/k8s/postgres.yaml
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: pg
+spec:
+  instances: 1                      # PoC; 3 for HA
+  storage:
+    size: 64Gi
+    storageClass: managed-csi-premium   # AKS; use your own class elsewhere
+  postgresql:
+    parameters:
+      max_connections: "500"
+      shared_buffers: 2GB
+      effective_cache_size: 6GB
+      work_mem: 16MB
+      max_wal_size: 8GB
+      synchronous_commit: "on"
+  bootstrap:
+    initdb:
+      database: aap
+      owner: aap
+  resources:
+    requests: {cpu: "2", memory: 8Gi}
+    limits: {memory: 8Gi}
+  affinity:
+    nodeSelector: {pool: platform}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: temporal
+spec:
+  cluster: {name: pg}
+  name: temporal
+  owner: aap
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: temporal-visibility
+spec:
+  cluster: {name: pg}
+  name: temporal_visibility
+  owner: aap

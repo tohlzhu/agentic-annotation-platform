@@ -1,0 +1,30 @@
+# LiteLLM proxy in place of `aap gateway` (PoC experiment E6). Workloads only see the alias names and
+# MODEL_GATEWAY_BASE_URL / MODEL_GATEWAY_API_KEY, so serving these aliases from LiteLLM is the whole swap.
+# Entra-only Foundry: LiteLLM fetches and refreshes the token itself; AZURE_CREDENTIAL picks the
+# azure-identity credential (DefaultAzureCredential, ManagedIdentityCredential,
+# DeploymentIdentityCredential for Workload Identity, ...). Tested with litellm 1.112.1.
+#   envsubst '$FOUNDRY_ENDPOINT $FOUNDRY_DEPLOYMENT' < deploy/gateway/litellm.yaml > litellm.yaml
+#   LITELLM_MASTER_KEY=sk-... litellm --config litellm.yaml --host 0.0.0.0 --port 8000
+# LiteLLM refuses to start without a master key. Workers send it (or, with a database, a virtual key
+# carrying its own budget) as MODEL_GATEWAY_API_KEY from the Secret model-gateway-key (deploy/k8s/aap.yaml).
+model_list:
+  - model_name: annotator-vlm
+    litellm_params:
+      model: azure/${FOUNDRY_DEPLOYMENT}
+      api_base: ${FOUNDRY_ENDPOINT}
+      api_version: v1
+      tpm: 4500000
+      rpm: 4500
+  - model_name: judge-llm
+    litellm_params:
+      model: azure/${FOUNDRY_DEPLOYMENT}
+      api_base: ${FOUNDRY_ENDPOINT}
+      api_version: v1
+      tpm: 500000
+      rpm: 500
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+litellm_settings:
+  enable_azure_ad_token_refresh: true
+  request_timeout: 180
+  num_retries: 3

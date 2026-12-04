@@ -1,0 +1,15 @@
+# Same aliases as gateway.yaml, served by the zero-cost mock backend (load / chaos tests).
+# Mock options: latency_s, explore_steps, final_tool, json_response, error_rate (fraction of calls answered
+# with 429, used by the E3 fault-injection run to exercise activity retries).
+aliases:
+  annotator-vlm:
+    backend: mock
+    model: mock
+    limits: {max_concurrency: 2048}
+    mock: {latency_s: 2.0, explore_steps: 2}
+  judge-llm:
+    backend: mock
+    model: mock
+    limits: {max_concurrency: 512}
+    mock: {latency_s: 1.0, json_response: {"agree": true, "score": 0.8, "issues": []}}
+max_retries: 3
