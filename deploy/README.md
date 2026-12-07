@@ -59,7 +59,9 @@ for pair in reader:aap-agent reader:aap-eval writer:aap-tools writer:aap-io writ
 done
 ```
 
-**权限拆分。** 每个组件有自己的 ServiceAccount。agent、eval worker 用只读身份（读帧、BEV 图和信号）；tools、io worker 和数据准备用读写身份；control worker 只连 Temporal，不绑定身份。PostgreSQL 凭据只注入 io worker。写权限目前覆盖整个容器；要按目录收紧（tools 只写 `derived/`，io 只写 `results/`、`manifests/`、`lake/`），可以在角色分配上加 ABAC 路径条件，或把这些目录拆到不同容器。PoC 实测时所有 Pod 共用一个读写身份，拆分后的清单尚未在集群上验证。
+**权限拆分。** 每个组件有自己的 ServiceAccount。agent、eval worker 用只读身份（读帧、BEV 图和信号）；tools、io worker 和数据准备用读写身份；control worker 只连 Temporal，不绑定身份。PostgreSQL 凭据只注入 io worker。写权限目前覆盖整个容器；要按目录收紧（tools 只写 `derived/`，io 只写 `results/`、`manifests/`、`lake/`），可以在角色分配上加 ABAC 路径条件，或把这些目录拆到不同容器。第二轮 PoC 在集群上核对过这套拆分：agent、eval 写存储返回 403，tools 能写 `derived/`，io 能写 `results/`；control Pod 不挂载 ServiceAccount token，也没有 Workload Identity 环境变量。
+
+**节点身份。** 不用 Workload Identity 的 Pod（如 control worker）仍能经 IMDS（`169.254.169.254`）取得节点 kubelet 身份的 token，PoC 中实测如此。该身份默认只有 ACR 拉取权限，PoC 中用它访问存储被拒绝（`AuthorizationPermissionMismatch`）。但给 kubelet 身份加的任何角色都对节点上的全部 Pod 生效，所以不要给它授予数据面权限。生产可以评估 AKS 的 [IMDS 访问限制](https://learn.microsoft.com/azure/aks/imds-restriction)（`--enable-imds-restriction`）。该功能处于预览阶段，与部分插件不兼容，PoC 未启用。
 
 **存储私网访问。** 很多组织用 Azure Policy 强制关闭存储账户的公网访问，PoC 环境就是如此。此时用 private endpoint 接入 AKS 子网。这个做法在生产环境同样推荐：
 
@@ -108,7 +110,7 @@ kubectl wait -n aap --for=condition=Ready cluster/pg --timeout=10m
 helm upgrade --install temporal temporal/temporal --version 1.8.0 -n aap -f deploy/helm/temporal-values.yaml --wait --timeout 10m
 ```
 
-Temporal chart 1.8.0 的 schema 配置是按 datastore 设置的（`createDatabase` / `manageSchema`），旧版 `schema.setup` 键不再生效。数据库由 CNPG `Database` 资源创建，所以 `createDatabase: false`。Temporal 的两个库归 role `temporal` 所有，台账与 Iceberg catalog 所在的库 `aap` 归 role `aap` 所有，两者互不授权。PoC 实测时两者共用 role `aap`，拆分后尚未在集群上验证。
+Temporal chart 1.8.0 的 schema 配置是按 datastore 设置的（`createDatabase` / `manageSchema`），旧版 `schema.setup` 键不再生效。数据库由 CNPG `Database` 资源创建，所以 `createDatabase: false`。Temporal 的两个库归 role `temporal` 所有，台账与 Iceberg catalog 所在的库 `aap` 归 role `aap` 所有，两者互不授权。第二轮 PoC 在集群上核对过：Temporal 以 role `temporal` 连接；两个 role 都读写不了对方库中的表，也不能在对方库的 `public` schema 建表。库级 `CONNECT` 仍保持 PostgreSQL 的默认设置，对 `PUBLIC` 开放。
 
 ## 5. 平台进程
 
@@ -125,7 +127,7 @@ envsubst '$AAP_IMAGE $AAP_DATA_ROOT $AZURE_STORAGE_ACCOUNT_NAME' < deploy/k8s/aa
 kubectl apply -n aap -f deploy/k8s/networkpolicy.yaml
 ```
 
-[k8s/aap.yaml](k8s/aap.yaml) 中每个队列一个 Deployment。`aap-worker-control` 只跑批次与分片工作流，放在按需节点池上，Spot 回收 work 池时编排不受影响。容器以镜像内的非 root 用户运行，根文件系统只读，`/tmp` 为 emptyDir。[k8s/networkpolicy.yaml](k8s/networkpolicy.yaml) 只放行必要的入站流量：tools 只接受 agent worker 访问，模型网关只接受 agent、eval worker 访问（`/metrics` 同端口，抓取时需另加规则），PostgreSQL 只接受 io worker、Temporal 和 CNPG operator 访问。Temporal 未加策略。securityContext 与网络策略同样未在集群上实测。
+[k8s/aap.yaml](k8s/aap.yaml) 中每个队列一个 Deployment。`aap-worker-control` 只跑批次与分片工作流，放在按需节点池上，Spot 回收 work 池时编排不受影响。agent worker 和 tools 用 `topologySpreadConstraints` 按节点分散，并要求至少两台 work 节点（`minDomains: 2`），work 池因此至少保持两台节点。分散按 ReplicaSet 计算（`matchLabelKeys: [pod-template-hash]`），滚动更新后的新副本同样均匀分布。一次 Spot 回收最多带走一半副本；补上的副本等新节点就绪，不会挤到剩下的节点上（[poc-report.md](../docs/poc-report.md) §10）。容器以镜像内的非 root 用户运行，根文件系统只读，`/tmp` 为 emptyDir。[k8s/networkpolicy.yaml](k8s/networkpolicy.yaml) 只放行必要的入站流量：tools 只接受 agent worker 访问，模型网关只接受 agent、eval worker 访问（`/metrics` 同端口，抓取时需另加规则），PostgreSQL 只接受 io worker、Temporal 和 CNPG operator 访问。Temporal 未加策略。第二轮 PoC 在集群上核对过：5 个 Deployment 都以 uid 10001 运行，`/app` 只读，`/tmp` 可写。策略放行的连接都可达：agent → tools，agent、eval → 网关，io → PostgreSQL，control → Temporal。其余组合都超时，例如 eval、io → tools，agent、eval、control、tools → PostgreSQL，io、control、tools → 网关。
 
 | 变量 | 用途 |
 |---|---|
@@ -154,7 +156,7 @@ worker 只认 `MODEL_GATEWAY_BASE_URL`（默认 `http://model-gateway:8000/v1`�
    chisel client --keepalive 25s http://127.0.0.1:9000 R:8000:127.0.0.1:8000
    ```
 
-   隧道控制端口只能经 port-forward 访问；NetworkPolicy 只放行带 `app.kubernetes.io/part-of: aap` 标签的 Pod 访问 8000 端口。`GATEWAY_STATE_FILE` 让预算计数跨网关重启保留。port-forward 和 chisel 断线后需要循环重连，自行用 systemd 或 shell 循环守护。
+   隧道控制端口只能经 port-forward 访问；与集群内网关一样，NetworkPolicy 只放行 agent、eval worker 访问 8000 端口。`GATEWAY_STATE_FILE` 让预算计数跨网关重启保留。port-forward 和 chisel 断线后需要循环重连，自行用 systemd 或 shell 循环守护。
 3. **客户 LiteLLM**：见 [gateway/litellm.yaml](gateway/litellm.yaml)。LiteLLM 自己获取并刷新 Entra token（`enable_azure_ad_token_refresh`，凭据类型由 `AZURE_CREDENTIAL` 选择），没有 master key 时拒绝启动。
 
    ```bash
@@ -191,7 +193,7 @@ $X aap export --batch-id <batch> --recipe-version <recipe-version>   # 重新导
 kubectl port-forward -n aap svc/temporal-web 8080:8080      # Temporal UI
 ```
 
-人工复核在批次结束后进行：`aap review` 更新台账中 `needs_review` 记录的结论，再用 `aap export` 重导出该批次。批次成员来自批次自身的分片清单，用新 batch id 重跑部分任务不会改变旧批次的导出范围。网关预算耗尽时，批次自动暂停（未完成的任务放回队列）。在网关侧调整预算后，执行 `aap resume --batch-id <batch>` 继续。
+人工复核在批次结束后进行：`aap review` 更新台账中 `needs_review` 记录的结论，再用 `aap export` 重导出该批次。批次成员来自批次自身的分片清单，用新 batch id 重跑部分任务不会改变旧批次的导出范围。网关预算耗尽时，批次自动暂停（未完成的任务放回队列）。在网关侧调整预算后，执行 `aap resume --batch-id <batch>` 继续。`aap status` 顶层的 `counts` 只汇总已结束的 shard；运行中 shard 已完成的计数和队列中待跑的任务数在 `running` 字段中。
 
 ## 8. 停止与清理
 

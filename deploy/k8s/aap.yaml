@@ -33,6 +33,12 @@ spec:
       nodeSelector: {pool: work}
       tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
       terminationGracePeriodSeconds: 30
+      # Spread over >= 2 work nodes so a Spot eviction takes at most half the replicas. A draining node is
+      # tainted and does not count, so its replacement pod waits for a new node instead of doubling up.
+      # Counted per ReplicaSet, so the pods of a rolling update are spread on their own.
+      topologySpreadConstraints:
+        - {maxSkew: 1, minDomains: 2, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule,
+           nodeTaintsPolicy: Honor, labelSelector: {matchLabels: *labels}, matchLabelKeys: [pod-template-hash]}
       securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: tools
@@ -70,6 +76,12 @@ spec:
       nodeSelector: {pool: work}
       tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
       terminationGracePeriodSeconds: 45   # worker drains in-flight activities for up to 30 s
+      # Spread over >= 2 work nodes so a Spot eviction takes at most half the replicas. A draining node is
+      # tainted and does not count, so its replacement pod waits for a new node instead of doubling up.
+      # Counted per ReplicaSet, so the pods of a rolling update are spread on their own.
+      topologySpreadConstraints:
+        - {maxSkew: 1, minDomains: 2, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule,
+           nodeTaintsPolicy: Honor, labelSelector: {matchLabels: *labels}, matchLabelKeys: [pod-template-hash]}
       securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: worker
@@ -205,7 +217,7 @@ spec:
           ports: [{containerPort: 8000, name: http}]
           volumeMounts: [{name: config, mountPath: /etc/aap}, {name: tmp, mountPath: /tmp}]
           readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
-          resources: {requests: {cpu: "1", memory: 1Gi}, limits: {memory: 2Gi}}
+          resources: {requests: {cpu: 250m, memory: 1Gi}, limits: {memory: 2Gi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
       volumes: [{name: config, configMap: {name: gateway-mock}}, {name: tmp, emptyDir: {sizeLimit: 1Gi}}]
 ---

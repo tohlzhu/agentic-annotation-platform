@@ -34,9 +34,22 @@ async def load_shard(target: str) -> list[str]:
 @activity.defn
 async def evaluate_annotation(inp: dict) -> dict:
     info = activity.info()
-    return await evaluator.evaluate(recipes.get(inp["recipe_version"]), inp["task_id"], inp["bag_id"],
+    evaluation = evaluator.evaluate(recipes.get(inp["recipe_version"]), inp["task_id"], inp["bag_id"],
                                     inp["annotation"], inp["evidence"], inp["attempt"],
                                     run_id=f"{info.workflow_id}/{info.workflow_run_id}")
+    return await _heartbeat_while(evaluation)
+
+
+async def _heartbeat_while(coro, every_s: float = 10.0):
+    """Heartbeat every `every_s` while `coro` runs, so the activity's heartbeat timeout can be much shorter than
+    a judge call. Calls that finish sooner (most evaluations) send no heartbeat and add no load on Temporal."""
+    task = asyncio.ensure_future(coro)
+    try:
+        while not (await asyncio.wait({task}, timeout=every_s))[0]:
+            activity.heartbeat()
+        return task.result()
+    finally:
+        task.cancel()
 
 
 @activity.defn

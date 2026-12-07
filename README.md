@@ -20,7 +20,7 @@
 | 文档 | 内容 |
 |---|---|
 | [docs/design.md](docs/design.md) | 需求理解、开源选型结论、架构、关键组件设计、PoC 实验计划、参考来源 |
-| [docs/poc-report.md](docs/poc-report.md) | PoC 实验结果（E1–E6，聚合指标）与实施中的发现 |
+| [docs/poc-report.md](docs/poc-report.md) | PoC 实验结果（两轮 E1–E6，聚合指标）与实施中的发现 |
 | [deploy/README.md](deploy/README.md) | 部署手册：Azure 资源、集群组件、模型网关的三种接法、数据准备、IDC 差异 |
 
 ## 架构一览

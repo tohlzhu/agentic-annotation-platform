@@ -104,7 +104,10 @@ class BagWorkflow:
                     activities.evaluate_annotation,
                     {"task_id": task_id, "bag_id": bag_id, "recipe_version": rv, "attempt": attempts,
                      "annotation": state["annotation"], "evidence": state["evidence"]},
-                    task_queue=EVAL_QUEUE, start_to_close_timeout=timedelta(minutes=3), retry_policy=_EVAL_RETRY)
+                    # A dispatch can be lost while Temporal's store is slow: the attempt counts as started but
+                    # no worker runs it. The heartbeat timeout retries it after 30 s instead of 3 minutes.
+                    task_queue=EVAL_QUEUE, start_to_close_timeout=timedelta(minutes=3),
+                    heartbeat_timeout=timedelta(seconds=30), retry_policy=_EVAL_RETRY)
                 eval_usage = llm.add_usage(eval_usage, evaluation["usage"])
                 if evaluation["verdict"] == evaluator.RETRY:
                     # One more agent pass with the evaluator's feedback and a few extra turns.

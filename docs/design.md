@@ -683,7 +683,7 @@ budget_usd: ${MODEL_BUDGET_USD}
   - 否则用带抖动的指数退避，最多额外重试 3 次；
   - 连接失败（请求未送达）同样重试；上游超时返回 504，网关不重发，因为上游可能已接受并计费。call_model activity 按 RetryPolicy 重试时，这次费用不在 `usage` 中，台账无法计入。
 - **超时：** 网关上游超时 180 s；平台客户端超时 225 s，留出在网关排队的时间；call_model activity 超时 4 分钟。
-- **预算闸门：** 每个请求先按估算的最大成本（估算 prompt token + `max_tokens`）预占预算，收到 `usage` 后按实际成本结算；已花费加在途预占将超过上限时返回 402。worker 将其转为 `BudgetExhausted`：该任务不计为失败、放回队列，所在 shard 和批次自动暂停，避免"静默烧钱"。在网关侧调高 `MODEL_BUDGET_USD` 并重启网关（已花费额由 `GATEWAY_STATE_FILE` 保留）后，用 `aap resume` 恢复批次。
+- **预算闸门：** 每个请求先按估算的最大成本（估算 prompt token + `max_tokens`）预占预算，收到 `usage` 后按实际成本结算；已花费加在途预占将超过上限时返回 402。worker 将其转为 `BudgetExhausted`：该任务不计入 shard 的失败数、放回队列，所在 shard 和批次自动暂停，避免"静默烧钱"。台账中该任务暂记为 `failed`（错误类型 `BudgetExhausted`），恢复后从头重跑并覆盖这条记录；中断前已完成的模型调用会重做，这部分花费计入网关、不计入台账（E4 中约占 4%）。在网关侧调高 `MODEL_BUDGET_USD` 并重启网关（已花费额由 `GATEWAY_STATE_FILE` 保留）后，用 `aap resume` 恢复批次。
 - **可观测：**
   - 每次请求一个 OTel span，带 `gen_ai.*` 属性；
   - Prometheus 指标：tokens、延迟、429 次数、预算余额。
@@ -756,11 +756,12 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
   - 平台内无长期密钥。对象存储和 Foundry 都使用 Workload Identity 取得 Entra token。
   - 存储账户禁用共享密钥。
   - 网关的 Foundry 身份只有推理角色。
-  - 每个组件使用独立的 ServiceAccount：agent／eval worker 只读存储，tools、io worker 和数据准备可写；只有 io worker 持有 PostgreSQL 凭据，Temporal 使用独立的数据库角色（[deploy/README.md](../deploy/README.md) §2、§4）。PoC 实测使用单一身份，拆分后的清单未在集群上验证。
+  - 每个组件使用独立的 ServiceAccount：agent／eval worker 只读存储，tools、io worker 和数据准备可写；只有 io worker 持有 PostgreSQL 凭据，Temporal 使用独立的数据库角色（[deploy/README.md](../deploy/README.md) §2、§4）。第二轮 PoC 已在集群上核对（[poc-report.md](poc-report.md) §10）。
+  - 不用 Workload Identity 的 Pod 仍可经 IMDS 取得节点 kubelet 身份的 token，所以 kubelet 身份不授予数据面权限；生产可评估 AKS 的 IMDS 访问限制（预览，deploy/README.md §2）。
 - **网络：**
   - API Server 设授权 IP 白名单；
   - 管理 UI 仅允许 port-forward；
-  - NetworkPolicy 按 Pod 限定访问：网关只接受 agent／eval worker，bag-tools 只接受 agent worker，PostgreSQL 只接受 io worker、Temporal 和 CNPG（[deploy/k8s/networkpolicy.yaml](../deploy/k8s/networkpolicy.yaml)，未在集群上验证）；
+  - NetworkPolicy 按 Pod 限定访问：网关只接受 agent／eval worker，bag-tools 只接受 agent worker，PostgreSQL 只接受 io worker、Temporal 和 CNPG（[deploy/k8s/networkpolicy.yaml](../deploy/k8s/networkpolicy.yaml)，第二轮 PoC 已在集群上核对）；
   - 容器以非 root 运行；除 RayJob（Ray 需写 `/tmp` 会话文件）外，根文件系统只读。
 - **代码执行：** 工具只读，模型不执行任意代码。后续引入代码工具时，必须放进 gVisor／Kata 沙箱，只读挂载对应 bag 切片。
 - **数据：** PoC 只用公开数据集，遵守其许可证（见 §7.1）；生产数据需先做驻留评估和脱敏（人脸、车牌）。
@@ -926,7 +927,7 @@ PoC 按本设计实施，下表列出与 v0.1 文字不一致或 v0.1 未写明�
 |---|---|---|---|
 | 网关接入 Foundry | 集群内网关 + 跨租户 Workload Identity | 网关跑在开发机上，使用已有 CLI 登录；经 chisel 反向隧道接入集群，Service 名不变 | 用户选择回退方案（§7.6）。worker 侧无差别；生产应走集群内网关或客户网关（[deploy/README.md](../deploy/README.md) §5.1） |
 | 存储网络 | 公网端点 + Workload Identity | private endpoint（blob、dfs）+ 私有 DNS 区域 | 实验订阅的 Azure Policy 强制关闭存储公网访问；生产同样推荐私网 |
-| 可观测性 | Langfuse + OpenTelemetry | **未部署 Langfuse**；用 PostgreSQL 台账（每任务 usage、工具序列、评估结论）、网关 Prometheus 指标和 Temporal UI | 控制 PoC 成本与范围；trace 回看能力未验证。OpenTelemetry 导出在 v0.3 补齐（§7.8） |
+| 可观测性 | Langfuse + OpenTelemetry | **未部署 Langfuse**；用 PostgreSQL 台账（每任务 usage、工具序列、评估结论）、网关 Prometheus 指标和 Temporal UI | 控制 PoC 成本与范围。OpenTelemetry 导出在 v0.3 补齐（§7.8），第二轮实验在 Jaeger 中验证了 trace 回看：一条 trace 串起 activity、工具调用和网关请求（[poc-report.md](poc-report.md) §10） |
 | 结果台账 | `results`、`runs` 两张表 | 单表 `aap_results`，主键 `(task_id, recipe_version)`，记录 JSON 中含 usage 与评估；`writes` 计数只在内容变化时加 1 | 一张表即可同时证明"不丢"（行数）与"不重"（`writes`） |
 | bag 工作流 ID | `bag/{recipe_version}/{bag_id}` | `bag/{recipe_version}/{task_id}`；`task_id` 为 bag id，或 `bag_id~k`（同一 bag 的独立重复任务，用于 E3、E4 放大负载）；复用策略 `ALLOW_DUPLICATE_FAILED_ONLY` | 已完成的任务不会重跑，失败的任务可重新提交。去重依赖 Temporal 保留期（PoC 为 3 天），见 §8 |
 | 修复轮 | 预算内 | schema 修复轮不计入 `max_steps`；评估器 RETRY 时额外增加 `retry_extra_steps` 步 | 强制提交后仍能修复一次格式错误 |
@@ -938,7 +939,7 @@ PoC 按本设计实施，下表列出与 v0.1 文字不一致或 v0.1 未写明�
 
 ### 7.8 代码审查后的修订（v0.3）
 
-PoC 实验之后，按代码审查修订了实现和本文相应章节。以下变化只经过单元测试和本地容器端到端验证，未在云上重跑实验；[poc-report.md](poc-report.md) 的数据仍来自修订前的代码。
+PoC 实验之后，按代码审查修订了实现和本文相应章节。2026-12-07 用修订后的代码在云上做了第二轮实验，结果见 [poc-report.md](poc-report.md) §10；该报告 §0–§9 的数据来自修订前的代码。
 
 - 人工复核改为事后复核（§5.5）；批次的导出与报告只读批次自身分片清单中的任务。
 - 网关预算按估算的最大成本预占、按实际 `usage` 结算；预算耗尽时批次自动暂停，任务放回队列（§5.4）。
@@ -947,7 +948,7 @@ PoC 实验之后，按代码审查修订了实现和本文相应章节。以下�
 - Batch、Shard 工作流移到独立的 `control` 队列（§4.3）。
 - OpenTelemetry trace 贯通 activity、工具调用和网关（§5.7）。
 - recipe 的输出 schema 只需遵守少量约定，L2 规则新增 `delta_ge`；scene-event-tagging 升至 0.1.1（§5.3）。
-- K8s：按组件拆分身份与 ServiceAccount、Temporal 独立数据库角色、NetworkPolicy、非 root 与只读根文件系统（§5.8）。清单经过 Helm 渲染、CRD schema 核对和本地只读容器验证，未在集群上验证。
+- K8s：按组件拆分身份与 ServiceAccount、Temporal 独立数据库角色、NetworkPolicy、非 root 与只读根文件系统（§5.8）。第二轮 PoC 在集群上核对了身份、数据库权限、securityContext 与网络策略。
 
 ---
 

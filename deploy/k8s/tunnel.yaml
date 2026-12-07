@@ -3,7 +3,8 @@
 #   kubectl apply -n aap -f deploy/k8s/tunnel.yaml
 #   kubectl port-forward -n aap deploy/model-gateway-tunnel 9000:8080 &
 #   chisel client http://127.0.0.1:9000 R:8000:127.0.0.1:8000     # gateway listening on 127.0.0.1:8000
-# The control port is only reachable through port-forward; the policy admits platform pods on 8000 only.
+# The control port is only reachable through port-forward; like the in-cluster gateways
+# (deploy/k8s/networkpolicy.yaml), port 8000 admits only the agent and eval workers.
 # With an in-cluster gateway (cross-tenant Workload Identity, or a customer LiteLLM), point the
 # model-gateway Service at it instead and delete this file's Deployment.
 apiVersion: apps/v1
@@ -45,5 +46,7 @@ spec:
   podSelector: {matchLabels: {app.kubernetes.io/name: model-gateway-tunnel}}
   policyTypes: [Ingress]
   ingress:
-    - from: [{podSelector: {matchLabels: {app.kubernetes.io/part-of: aap}}}]
+    - from:
+        - podSelector:
+            matchExpressions: [{key: app.kubernetes.io/name, operator: In, values: [aap-worker-agent, aap-worker-eval]}]
       ports: [{port: 8000, protocol: TCP}]

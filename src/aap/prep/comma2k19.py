@@ -7,8 +7,10 @@ so a worker only downloads the files it needs (~40 MB per segment). License: MIT
 from __future__ import annotations
 
 import os
+import random
+import time
 import zipfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
 
@@ -36,6 +38,35 @@ def bag_id_for(segment: str) -> str:
     return "comma2k19-" + route.replace("|", "-") + f"-{int(seg):02d}"
 
 
+RETRIES = 5
+BACKOFF_S = 5.0
+
+
+def _retry_after(exc: BaseException) -> float | None:
+    """Seconds the server asked to wait for a 429 / 5xx (0 if unspecified); None for other errors."""
+    # fsspec reports a failed size probe as FileNotFoundError; the aiohttp response error is its cause.
+    while exc is not None and not isinstance(getattr(exc, "status", None), int):
+        exc = exc.__cause__
+    if exc is None or not (exc.status == 429 or exc.status >= 500):
+        return None
+    try:
+        return float((exc.headers or {}).get("Retry-After", 0))
+    except ValueError:
+        return 0.0
+
+
+def _with_retry(fn: Callable[[], object]):
+    """The hub rate-limits many concurrent range readers; back off instead of failing the segment."""
+    for attempt in range(RETRIES + 1):
+        try:
+            return fn()
+        except Exception as e:
+            wait = _retry_after(e)
+            if wait is None or attempt == RETRIES:
+                raise
+            time.sleep(max(wait, BACKOFF_S * 2**attempt * random.uniform(0.5, 1.5)))
+
+
 @contextmanager
 def _open_zip(chunk: int) -> Iterator[zipfile.ZipFile]:
     # ZipFile does not close a file object it was given, so both are closed here.
@@ -44,16 +75,19 @@ def _open_zip(chunk: int) -> Iterator[zipfile.ZipFile]:
 
 
 def list_segments(chunk: int) -> list[str]:
-    with _open_zip(chunk) as zf:
-        names = zf.namelist()
-    return sorted({"/".join(p[:3]) for n in names if len(p := n.split("/")) > 3 and p[2].isdigit()})
+    def names() -> list[str]:
+        with _open_zip(chunk) as zf:
+            return zf.namelist()
+    return sorted({"/".join(p[:3]) for n in _with_retry(names) if len(p := n.split("/")) > 3 and p[2].isdigit()})
 
 
 def fetch_segment(segment: str, dest: str, zf: zipfile.ZipFile | None = None) -> str:
     """Extract the files the converter needs into dest/<segment>; returns that directory."""
     if zf is None:
-        with _open_zip(int(segment.split("/")[0].removeprefix("Chunk_"))) as opened:
-            return fetch_segment(segment, dest, opened)
+        def fetch() -> str:
+            with _open_zip(int(segment.split("/")[0].removeprefix("Chunk_"))) as opened:
+                return fetch_segment(segment, dest, opened)
+        return _with_retry(fetch)
     root = os.path.join(dest, bag_id_for(segment))
     for name in zf.namelist():
         rel = name[len(segment) + 1:]

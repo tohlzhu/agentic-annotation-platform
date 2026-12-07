@@ -227,6 +227,10 @@ async def test_batch_end_to_end_idempotent_and_replayable(workers, rv, monkeypat
     replayer = Replayer(workflows=WORKFLOWS, plugins=[LangGraphPlugin(graphs={GRAPH_NAME: build_graph()})])
     for history in histories:
         await replayer.replay_workflow(history)
+    # A lost evaluation dispatch is retried after the heartbeat timeout, not the 3-minute start-to-close.
+    scheduled = [e.activity_task_scheduled_event_attributes for e in histories[0].events
+                 if e.HasField("activity_task_scheduled_event_attributes")]
+    assert [a.heartbeat_timeout.seconds for a in scheduled if a.activity_type.name == "evaluate_annotation"] == [30]
 
 
 async def test_rule_failure_retries_once_with_feedback(workers, rv, monkeypatch):
@@ -294,7 +298,7 @@ async def test_failed_shard_fails_the_batch(workers, rv, monkeypatch):
     assert isinstance(e.value.cause, ChildWorkflowError)
 
 
-async def test_budget_exhaustion_pauses_the_batch_until_resume(workers, rv, monkeypatch):
+async def test_budget_exhaustion_pauses_the_batch_until_resume(workers, rv, monkeypatch, via_test_client):
     model = FailingModel("BudgetExhausted")
     monkeypatch.setattr(llm, "chat", model)
     batch = f"p-{uuid.uuid4().hex[:6]}"
@@ -309,6 +313,8 @@ async def test_budget_exhaustion_pauses_the_batch_until_resume(workers, rv, monk
     # The task went back into the queue instead of being counted as failed.
     shard = workers.get_workflow_handle(f"shard/{batch}/00000")
     assert await shard.query(ShardWorkflow.progress) == {"counts": {}, "usage": {}, "paused": True, "queued": 2}
+    status = await cli.control(argparse.Namespace(cmd="status", batch_id=batch))
+    assert status["paused"] and status["running"] == {"counts": {}, "queued": 2}
     assert _record(rv, tasks[0])["status"] == "failed"
     model.failing = False  # the gateway budget was raised
     await handle.signal(BatchWorkflow.resume)

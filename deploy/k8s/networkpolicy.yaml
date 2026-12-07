@@ -1,6 +1,6 @@
 # Ingress policies for the platform's own pods; Temporal is left open inside the namespace.
 # Needs a CNI that enforces NetworkPolicy (the AKS setup in deploy/README.md §2 uses Cilium). Kubelet probes
-# and kubectl port-forward come from the node and are not affected. Not exercised in the PoC.
+# and kubectl port-forward come from the node and are not affected. Verified on the PoC cluster (deploy/README.md §5).
 #   kubectl apply -n aap -f deploy/k8s/networkpolicy.yaml
 # MCP bag tools: only the agent worker calls them.
 apiVersion: networking.k8s.io/v1

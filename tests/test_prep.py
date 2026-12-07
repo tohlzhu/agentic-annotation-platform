@@ -1,6 +1,7 @@
 import os
 import zipfile
 
+import aiohttp
 import pytest
 
 from aap import storage
@@ -62,3 +63,35 @@ def test_comma2k19_zip_handles_are_closed(tmp_path, monkeypatch):
     assert sorted(os.path.relpath(os.path.join(d, f), root) for d, _, fs in os.walk(root) for f in fs) == [
         "global_pose/frame_times", "processed_log/CAN/speed/t", "video.hevc"]
     assert len(opened) == 2 and all(zf.fp is None and src.closed for zf, src in opened)
+
+
+def test_comma2k19_backs_off_on_rate_limits(monkeypatch):
+    def http_error(status, **headers):
+        return aiohttp.ClientResponseError(None, (), status=status, headers=headers)
+
+    def probe_failed(cause):   # fsspec hides a failed size probe behind FileNotFoundError
+        e = FileNotFoundError("https://hub/Chunk_1.zip")
+        e.__cause__ = cause
+        return e
+
+    sleeps, calls = [], []
+    monkeypatch.setattr(comma2k19.time, "sleep", sleeps.append)
+
+    def flaky(errors):
+        def fn():
+            calls.append(1)
+            if errors:
+                raise errors.pop(0)
+            return "ok"
+        return fn
+
+    assert comma2k19._with_retry(flaky([http_error(429, **{"Retry-After": "30"}), probe_failed(http_error(503))])) == "ok"
+    assert sleeps[0] == 30 and 0 < sleeps[1] < 30
+    for permanent in (FileNotFoundError("https://hub/Chunk_9.zip"), probe_failed(http_error(403))):
+        with pytest.raises(type(permanent)):
+            comma2k19._with_retry(flaky([permanent]))
+    assert len(sleeps) == 2
+    calls.clear()
+    with pytest.raises(aiohttp.ClientResponseError):
+        comma2k19._with_retry(flaky([http_error(429) for _ in range(comma2k19.RETRIES + 1)]))
+    assert len(calls) == comma2k19.RETRIES + 1

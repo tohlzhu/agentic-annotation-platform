@@ -1,8 +1,11 @@
+import asyncio
+
 import numpy as np
 import pytest
 from conftest import RECIPES_DIR
+from temporalio.testing import ActivityEnvironment
 
-from aap import evaluator, recipes
+from aap import activities, evaluator, recipes
 from aap.gateway.mock import example_from_schema
 
 
@@ -156,3 +159,15 @@ async def test_judge_verdict_is_parsed_strictly(judge_calls, reply):
     replies.append(reply)
     verdict, _usage = await evaluator.judge(_recipe(), _annotation(), EVIDENCE, "r")
     assert verdict["agree"] is False and verdict["issues"] == ["judge returned no valid JSON verdict"]
+
+
+async def test_evaluation_heartbeats_only_while_it_waits():
+    beats, env = [], ActivityEnvironment()
+    env.on_heartbeat = lambda *details: beats.append(details)
+
+    async def evaluation(seconds):
+        await asyncio.sleep(seconds)
+        return seconds
+
+    assert await env.run(activities._heartbeat_while, evaluation(0.01), 0.1) == 0.01 and beats == []
+    assert await env.run(activities._heartbeat_while, evaluation(0.25), 0.1) == 0.25 and beats

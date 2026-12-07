@@ -65,7 +65,14 @@ async def control(a) -> dict:
         await handle.signal(a.cmd)
     progress = await handle.query("progress")
     desc = await handle.describe()
-    return {"status": desc.status.name if desc.status else None, **progress}
+    # The batch counts only finished shards; add what the running ones have done and still hold in their queues.
+    counts, queued = Counter(), 0
+    for wid in progress.get("running_shards", []):
+        shard = await client.get_workflow_handle(wid).query("progress")
+        counts.update(shard["counts"])
+        queued += shard["queued"]
+    return {"status": desc.status.name if desc.status else None, **progress,
+            "running": {"counts": dict(counts), "queued": queued}}
 
 
 async def review(a) -> dict:
