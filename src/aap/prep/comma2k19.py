@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import os
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from functools import partial
 
 import av
@@ -34,19 +36,24 @@ def bag_id_for(segment: str) -> str:
     return "comma2k19-" + route.replace("|", "-") + f"-{int(seg):02d}"
 
 
-def _open_zip(chunk: int) -> zipfile.ZipFile:
-    return zipfile.ZipFile(fsspec.open(CHUNK_URL.format(chunk), block_size=4 * 2**20).open())
+@contextmanager
+def _open_zip(chunk: int) -> Iterator[zipfile.ZipFile]:
+    # ZipFile does not close a file object it was given, so both are closed here.
+    with fsspec.open(CHUNK_URL.format(chunk), block_size=4 * 2**20) as f, zipfile.ZipFile(f) as zf:
+        yield zf
 
 
 def list_segments(chunk: int) -> list[str]:
-    names = _open_zip(chunk).namelist()
+    with _open_zip(chunk) as zf:
+        names = zf.namelist()
     return sorted({"/".join(p[:3]) for n in names if len(p := n.split("/")) > 3 and p[2].isdigit()})
 
 
 def fetch_segment(segment: str, dest: str, zf: zipfile.ZipFile | None = None) -> str:
     """Extract the files the converter needs into dest/<segment>; returns that directory."""
-    chunk = int(segment.split("/")[0].removeprefix("Chunk_"))
-    zf = zf or _open_zip(chunk)
+    if zf is None:
+        with _open_zip(int(segment.split("/")[0].removeprefix("Chunk_"))) as opened:
+            return fetch_segment(segment, dest, opened)
     root = os.path.join(dest, bag_id_for(segment))
     for name in zf.namelist():
         rel = name[len(segment) + 1:]

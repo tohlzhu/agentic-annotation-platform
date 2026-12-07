@@ -2,6 +2,7 @@
 # Segments are fetched by HTTP Range straight from the public zip, so nothing is staged locally.
 #   envsubst '$AAP_IMAGE' < deploy/k8s/rayjob-prep.yaml | kubectl apply -n aap -f -
 # Re-running is idempotent (bags with an index are skipped); delete the RayJob first to re-submit.
+# Ray writes its session files under /tmp, so the root filesystem stays writable here.
 apiVersion: ray.io/v1
 kind: RayJob
 metadata:
@@ -19,13 +20,15 @@ spec:
         metadata:
           labels: {app.kubernetes.io/part-of: aap, azure.workload.identity/use: "true"}
         spec:
-          serviceAccountName: aap
+          serviceAccountName: aap-prep
           nodeSelector: {pool: platform}
+          securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
           containers:
             - name: ray-head
               image: ${AAP_IMAGE}
               envFrom: [{configMapRef: {name: aap-config}}]
               resources: {requests: {cpu: 500m, memory: 3Gi}, limits: {memory: 3Gi}}
+              securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
     workerGroupSpecs:
       - groupName: cpu
         replicas: 2
@@ -36,11 +39,13 @@ spec:
           metadata:
             labels: {app.kubernetes.io/part-of: aap, azure.workload.identity/use: "true"}
           spec:
-            serviceAccountName: aap
+            serviceAccountName: aap-prep
             nodeSelector: {pool: work}
+            securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
             tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
             containers:
               - name: ray-worker
                 image: ${AAP_IMAGE}
                 envFrom: [{configMapRef: {name: aap-config}}]
                 resources: {requests: {cpu: "6", memory: 20Gi}, limits: {cpu: "6", memory: 20Gi}}
+                securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}

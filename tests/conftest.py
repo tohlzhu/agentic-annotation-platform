@@ -1,6 +1,10 @@
 from pathlib import Path
 
 import numpy as np
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from PIL import Image
 
 from aap import storage
@@ -9,6 +13,12 @@ from aap.bag.mcapio import STATE_FIELDS, BagWriter
 from aap.prep.common import to_jpeg
 
 RECIPES_DIR = Path(__file__).resolve().parents[1] / "recipes"
+
+# One in-memory span sink for the session: the global tracer provider can be set only once.
+SPANS = InMemorySpanExporter()
+_provider = TracerProvider()
+_provider.add_span_processor(SimpleSpanProcessor(SPANS))
+trace.set_tracer_provider(_provider)
 DURATION_S = 20.0
 BRAKE_S = 8.0        # -5 m/s² from 10 m/s: stops at 10 s, pulls away at 14 s
 

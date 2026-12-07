@@ -1,5 +1,9 @@
 # One CloudNativePG cluster for the platform: Temporal persistence + visibility, run ledger, Iceberg catalog.
-# The operator generates the credentials of role aap in secret pg-app (keys username, password, uri, ...).
+# Two roles: aap owns database aap (ledger, Iceberg catalog; only the io worker uses it) and temporal owns the
+# Temporal databases. The operator generates the credentials of role aap in secret pg-app (keys username,
+# password, uri, ...); the password of role temporal comes from secret pg-temporal, created beforehand:
+#   kubectl create secret generic pg-temporal -n aap --type=kubernetes.io/basic-auth \
+#     --from-literal=username=temporal --from-literal=password="$(openssl rand -hex 24)"
 #   kubectl apply -n aap -f deploy/k8s/postgres.yaml
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -22,6 +26,9 @@ spec:
     initdb:
       database: aap
       owner: aap
+  managed:
+    roles:
+      - {name: temporal, ensure: present, login: true, passwordSecret: {name: pg-temporal}}
   resources:
     requests: {cpu: "2", memory: 8Gi}
     limits: {memory: 8Gi}
@@ -35,7 +42,7 @@ metadata:
 spec:
   cluster: {name: pg}
   name: temporal
-  owner: aap
+  owner: temporal
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Database
@@ -44,4 +51,4 @@ metadata:
 spec:
   cluster: {name: pg}
   name: temporal_visibility
-  owner: aap
+  owner: temporal

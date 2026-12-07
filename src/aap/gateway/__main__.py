@@ -4,9 +4,9 @@ import argparse
 
 import uvicorn
 
+from aap import telemetry
 from aap.gateway.app import create_app
 from aap.gateway.config import load_config
-from aap.telemetry import setup_tracing
 
 
 def main() -> None:
@@ -15,8 +15,11 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
     args = parser.parse_args()
-    setup_tracing("aap-model-gateway")
-    uvicorn.run(create_app(load_config(args.config)), host=args.host, port=args.port, log_level="info")
+    telemetry.setup_tracing("aap-model-gateway")
+    try:
+        uvicorn.run(create_app(load_config(args.config)), host=args.host, port=args.port, log_level="info")
+    finally:
+        telemetry.shutdown()
 
 
 if __name__ == "__main__":

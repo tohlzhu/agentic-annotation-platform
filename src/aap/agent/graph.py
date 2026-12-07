@@ -43,11 +43,12 @@ class AgentState(TypedDict, total=False):
     max_steps: int                 # model turns allowed (recipe budget, extended on evaluator retry)
     messages: Annotated[list[dict], operator.add]   # OpenAI-format messages, images as storage URIs
     evidence: Annotated[list[dict], operator.add]   # everything the tools returned that can be cited
-    tool_log: Annotated[list[dict], operator.add]   # {tool, ok, ms} per tool call
+    tool_log: Annotated[list[dict], operator.add]   # {tool, ok, ms, phase} per tool call
     steps: int
     images: int
     usage: dict
     force_submit: bool
+    retrying: bool                 # evaluator retry pass: only the step budget forces a submission
     repairs: int
     annotation: dict | None
     errors: list[str]
@@ -74,12 +75,16 @@ def _image_message(items: list[dict], note: str = "") -> dict:
     return {"role": "user", "content": parts}
 
 
-def _strip_uris(value):
-    """Tool results as shown to the model: URIs are runtime plumbing, not something to reason about."""
+def _strip_uris(value, hidden: frozenset = frozenset()):
+    """Tool results as shown to the model: URIs are runtime plumbing, not something to reason about.
+    Images in `hidden` were not attached (image budget) and are marked so the model doesn't cite them."""
     if isinstance(value, dict):
-        return {k: _strip_uris(v) for k, v in value.items() if k != "uri"}
+        out = {k: _strip_uris(v, hidden) for k, v in value.items() if k != "uri"}
+        if value.get("uri") in hidden:
+            out["attached"] = False
+        return out
     if isinstance(value, list):
-        return [_strip_uris(v) for v in value]
+        return [_strip_uris(v, hidden) for v in value]
     return value
 
 
@@ -100,20 +105,26 @@ async def observe(state: AgentState) -> dict:
     recipe = recipes.get(state["recipe_version"])
     init = recipe["initial_frames"]
     bag_id = state["bag_id"]
-    t0 = time.monotonic()
+    log = []
     async with tools.session() as s:
+        t0 = time.monotonic()
         ok, overview = await tools.call(s, "get_bag_overview", {"bag_id": bag_id})
         if not ok:
             raise RuntimeError(f"get_bag_overview failed for {bag_id}: {overview}")
+        log.append({"tool": "get_bag_overview", "ok": True, "ms": round((time.monotonic() - t0) * 1000),
+                    "phase": "observe"})
         cams = overview["cameras"]
         cam = next((c for c in init["cameras"] if c in cams), cams[0] if cams else None)
         frames: dict = {"frames": []}
         if cam:
+            t0 = time.monotonic()
             ok, frames = await tools.call(s, "get_frames", {"bag_id": bag_id, "camera": cam,
                                                             "max_frames": init["max_frames"],
                                                             "max_side": init["max_side"]})
             if not ok:
                 raise RuntimeError(f"initial get_frames failed for {bag_id}: {frames}")
+            log.append({"tool": "get_frames", "ok": True, "ms": round((time.monotonic() - t0) * 1000),
+                        "phase": "observe"})
     evidence = _evidence_of("get_frames", frames)
     text = (f"Bag {bag_id}. Overview (from get_bag_overview):\n"
             f"{json.dumps(overview, separators=(',', ':'))}\n"
@@ -125,7 +136,7 @@ async def observe(state: AgentState) -> dict:
         "max_steps": state.get("max_steps") or recipe["budget"]["max_steps"],
         "messages": [first],
         "evidence": evidence,
-        "tool_log": [{"tool": "get_bag_overview", "ok": True, "ms": round((time.monotonic() - t0) * 1000)}],
+        "tool_log": log,
         "images": len(evidence),
     }
 
@@ -159,13 +170,14 @@ async def call_model(state: AgentState) -> dict:
     recipe = recipes.get(state["recipe_version"])
     budget = recipe["budget"]
     steps, usage = state.get("steps", 0), state.get("usage") or {}
-    force = (state.get("force_submit", False) or steps + 1 >= state["max_steps"]
-             or state.get("images", 0) >= budget["max_images"]
-             or usage.get("prompt_tokens", 0) + usage.get("last_prompt_tokens", 0) >= budget["max_input_tokens"])
+    # A retry pass starts with the image and token budgets spent; its extra steps are the only limit.
+    over_budget = not state.get("retrying") and (
+        state.get("images", 0) >= budget["max_images"]
+        or usage.get("prompt_tokens", 0) + usage.get("last_prompt_tokens", 0) >= budget["max_input_tokens"])
+    force = state.get("force_submit", False) or steps + 1 >= state["max_steps"] or over_budget
     system = {"role": "system", "content": Template(recipe["prompt"]).safe_substitute(
         max_steps=state["max_steps"], max_images=budget["max_images"])}
-    async with tools.session() as s:
-        specs = await tools.specs(s, recipe["tools"])
+    specs = await tools.specs(recipe["tools"])
     messages = await asyncio.to_thread(_resolve_images, state["messages"])
     msg, u = await llm.chat(
         recipe["model_alias"], [system, *messages], run_id=_run_id(),
@@ -196,23 +208,27 @@ async def call_tools(state: AgentState) -> dict:
                     ok, result = False, "arguments must be a JSON object"
                 else:
                     ok, result = await tools.call(s, name, {**args, "bag_id": state["bag_id"]})
-            log.append({"tool": name, "ok": ok, "ms": round((time.monotonic() - t0) * 1000)})
+            log.append({"tool": name, "ok": ok, "ms": round((time.monotonic() - t0) * 1000), "phase": "agent"})
             if ok:
-                items = _evidence_of(name, result)
-                evidence += items
-                for it in items:
-                    if "uri" in it:
-                        if images < max_images:
-                            shown.append(it)
-                            images += 1
-                        else:
-                            hidden += 1
-                content = json.dumps(_strip_uris(result), separators=(",", ":"))
+                # Only what the model actually saw can be cited: images beyond the budget are not evidence.
+                not_attached = set()
+                for it in _evidence_of(name, result):
+                    if "uri" not in it:
+                        evidence.append(it)
+                    elif images < max_images:
+                        shown.append(it)
+                        evidence.append(it)
+                        images += 1
+                    else:
+                        not_attached.add(it["uri"])
+                hidden += len(not_attached)
+                content = json.dumps(_strip_uris(result, frozenset(not_attached)), separators=(",", ":"))
             else:
                 content = f"ERROR: {result}"
             replies.append({"role": "tool", "tool_call_id": tc["id"], "content": content})
     if shown or hidden:
-        note = f"{hidden} more image(s) not attached: image budget exhausted." if hidden else ""
+        note = (f"{hidden} more image(s) not attached (marked attached=false): image budget exhausted. "
+                "They are not evidence and must not be cited.") if hidden else ""
         replies.append(_image_message(shown, note))
     return {"messages": replies, "evidence": evidence, "tool_log": log, "images": images}
 

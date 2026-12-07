@@ -1,0 +1,53 @@
+# Ingress policies for the platform's own pods; Temporal is left open inside the namespace.
+# Needs a CNI that enforces NetworkPolicy (the AKS setup in deploy/README.md §2 uses Cilium). Kubelet probes
+# and kubectl port-forward come from the node and are not affected. Not exercised in the PoC.
+#   kubectl apply -n aap -f deploy/k8s/networkpolicy.yaml
+# MCP bag tools: only the agent worker calls them.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: aap-tools
+spec:
+  podSelector: {matchLabels: {app.kubernetes.io/name: aap-tools}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app.kubernetes.io/name: aap-worker-agent}}}]
+      ports: [{port: 8080, protocol: TCP}]
+---
+# In-cluster and mock model gateways: only the agent and eval workers call models. /metrics is served on the
+# same port; to scrape it, add a rule for your monitoring namespace, e.g.
+#   - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+#     ports: [{port: 8000, protocol: TCP}]
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: model-gateway
+spec:
+  podSelector:
+    matchExpressions: [{key: app.kubernetes.io/name, operator: In, values: [aap-gateway, aap-gateway-mock]}]
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchExpressions: [{key: app.kubernetes.io/name, operator: In, values: [aap-worker-agent, aap-worker-eval]}]
+      ports: [{port: 8000, protocol: TCP}]
+---
+# PostgreSQL: the io worker (ledger, Iceberg catalog) and Temporal; instances replicate among themselves, and
+# the CNPG operator reaches the instance manager on 8000.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pg
+spec:
+  podSelector: {matchLabels: {cnpg.io/cluster: pg}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector: {matchLabels: {app.kubernetes.io/name: aap-worker-io}}
+        - podSelector: {matchLabels: {app.kubernetes.io/name: temporal}}
+        - podSelector: {matchLabels: {cnpg.io/cluster: pg}}
+      ports: [{port: 5432, protocol: TCP}]
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
+        - podSelector: {matchLabels: {cnpg.io/cluster: pg}}
+      ports: [{port: 8000, protocol: TCP}]

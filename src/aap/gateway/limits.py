@@ -12,24 +12,33 @@ IMAGE_TOKEN_ESTIMATE = 300
 DEFAULT_COMPLETION_ESTIMATE = 1024
 
 
-def estimate_tokens(body: dict) -> int:
-    """Rough upper bound of tokens a chat request consumes (text chars/3 + images + max output)."""
+def estimate_split(body: dict) -> tuple[int, int]:
+    """Rough upper bound of (input, output) tokens of a chat request: text chars/3 + images, max output."""
     chars, images = 0, 0
-    for msg in body.get("messages", []):
+    for msg in body.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
         content = msg.get("content")
         if isinstance(content, str):
             chars += len(content)
         elif isinstance(content, list):
             for part in content:
+                if not isinstance(part, dict):
+                    continue
                 if part.get("type") == "image_url":
                     images += 1
                 else:
-                    chars += len(part.get("text", ""))
+                    chars += len(part.get("text") or "")
         for call in msg.get("tool_calls") or []:
-            chars += len(call.get("function", {}).get("arguments", ""))
-    chars += len(json.dumps(body.get("tools", [])))
-    max_out = body.get("max_completion_tokens") or body.get("max_tokens") or DEFAULT_COMPLETION_ESTIMATE
-    return chars // 3 + images * IMAGE_TOKEN_ESTIMATE + int(max_out)
+            chars += len((call.get("function") or {}).get("arguments") or "")
+    chars += len(json.dumps(body.get("tools") or []))
+    max_out = next((body[k] for k in ("max_completion_tokens", "max_tokens") if body.get(k) is not None),
+                   DEFAULT_COMPLETION_ESTIMATE)
+    return chars // 3 + images * IMAGE_TOKEN_ESTIMATE, int(max_out)
+
+
+def estimate_tokens(body: dict) -> int:
+    return sum(estimate_split(body))
 
 
 class TokenBucket:
@@ -66,19 +75,32 @@ class BudgetExhausted(Exception):
 
 
 class Budget:
-    """Cumulative spend in USD, persisted so a restart does not reset the cap."""
+    """Cumulative spend in USD, persisted so a restart does not reset the cap.
+
+    Each request reserves its estimated worst-case cost before it is sent and settles to the billed cost,
+    so concurrent requests cannot together overshoot the cap.
+    """
 
     def __init__(self, limit_usd: float | None, state_file: str | None):
         self.limit = limit_usd
         self.state_file = Path(state_file) if state_file else None
         self.spent = 0.0
+        self.reserved = 0.0
         self._last_flush = 0.0
         if self.state_file and self.state_file.exists():
             self.spent = float(json.loads(self.state_file.read_text()).get("spent_usd", 0.0))
 
-    def check(self) -> None:
-        if self.limit is not None and self.spent >= self.limit:
-            raise BudgetExhausted(f"model budget exhausted: spent ${self.spent:.4f} of ${self.limit:.2f}")
+    def reserve(self, usd: float) -> None:
+        if self.limit is not None and self.spent + self.reserved + usd > self.limit:
+            raise BudgetExhausted(f"model budget exhausted: spent ${self.spent:.4f} (+${self.reserved:.4f} in flight) "
+                                  f"of ${self.limit:.2f}; this request may cost up to ${usd:.4f}")
+        self.reserved += usd
+
+    def settle(self, reserved: float, usd: float) -> None:
+        """Release a reservation and record what the request actually cost (0 if it was not billed)."""
+        self.reserved = max(self.reserved - reserved, 0.0)
+        if usd:
+            self.add(usd)
 
     def add(self, usd: float) -> None:
         self.spent += usd
@@ -96,4 +118,4 @@ class Budget:
 
     @property
     def remaining(self) -> float | None:
-        return None if self.limit is None else max(self.limit - self.spent, 0.0)
+        return None if self.limit is None else max(self.limit - self.spent - self.reserved, 0.0)

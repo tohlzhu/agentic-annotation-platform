@@ -19,7 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError as _MCPToolError
 from PIL import Image, ImageDraw
 
 from aap import storage
-from aap.bag.index import bag_uri, derived_uri, index_uri, jpeg_thumbnail
+from aap.bag.index import bag_uri, derived_uri, index_uri
 from aap.bag.mcapio import CAMERA_TOPIC, LIDAR_TOPIC, STATE_FIELDS, iter_messages, pointcloud_xyzi, reader
 
 MAX_FRAMES = 8
@@ -46,17 +46,57 @@ def manifest(bag_id: str) -> dict:
     return json.loads(_manifest_cached(bag_id))
 
 
-def _signals(bag_id: str) -> dict[str, np.ndarray]:
+def load_signals(bag_id: str) -> dict[str, np.ndarray]:
     with storage.open_uri(index_uri(bag_id, "signals.parquet")) as f:
         table = pq.read_table(f)
     return {name: table.column(name).to_numpy(zero_copy_only=False).astype(float) for name in table.column_names}
 
 
 def _stamps(bag_id: str, topic: str, start_ns: int | None = None, end_ns: int | None = None) -> list[int]:
-    """Log times on a topic without decoding the payloads."""
+    """Log times on a topic without decoding the payloads (index v1 has no timestamp tables)."""
     with storage.open_uri(bag_uri(bag_id)) as f:
         return [msg.log_time for _s, _c, msg in reader(f).iter_messages(
             topics=[topic], starting_at=start_ns, ending_before=end_ns, log_time_order=True)]
+
+
+def _has_stamp_index(m: dict) -> bool:
+    return int(m.get("index_version", "1")) >= 2
+
+
+def _read_index(bag_id: str, name: str):
+    with storage.open_uri(index_uri(bag_id, name)) as f:
+        return pq.read_table(f)
+
+
+def _frame_stamps(bag_id: str, m: dict, camera: str, lo_ns: int, hi_ns: int) -> tuple[list[int], dict]:
+    """Frame log times in [lo_ns, hi_ns] and their source sizes {t_ns: (w, h)} (empty for index v1)."""
+    if not _has_stamp_index(m):
+        return _stamps(bag_id, CAMERA_TOPIC.format(camera), lo_ns, hi_ns + 1), {}
+    table = _read_index(bag_id, "frames.parquet")
+    cam = table.column("camera").to_numpy(zero_copy_only=False)
+    t = table.column("t_ns").to_numpy()
+    sel = np.flatnonzero((cam == camera) & (t >= lo_ns) & (t <= hi_ns))
+    w, h = table.column("width").to_numpy()[sel], table.column("height").to_numpy()[sel]
+    stamps = [int(x) for x in t[sel]]
+    return stamps, {s: (int(a), int(b)) for s, a, b in zip(stamps, w, h)}
+
+
+def thumbnail_size(width: int, height: int, max_side: int) -> tuple[int, int]:
+    """Size of jpeg_thumbnail's output for a width x height source (never upscaled)."""
+    scale = min(1.0, max_side / max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def jpeg_thumbnail(data: bytes, max_side: int, quality: int = 80) -> bytes:
+    im = Image.open(io.BytesIO(data))
+    size = thumbnail_size(*im.size, max_side)
+    im.draft("RGB", (2 * size[0], 2 * size[1]))   # JPEG: decode at a reduced scale, still >= 2x the target
+    im = im.convert("RGB")
+    if im.size != size:
+        im = im.resize(size, Image.Resampling.BICUBIC)
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=quality)
+    return out.getvalue()
 
 
 def _window(m: dict, start_s: float | None, end_s: float | None) -> tuple[float, float]:
@@ -86,17 +126,19 @@ def _local_minima(t: np.ndarray, v: np.ndarray, below: float, k: int = 3, gap_s:
 def get_bag_overview(bag_id: str) -> dict:
     """Bag duration, sensors, signal summary and candidate moments worth looking at."""
     m = manifest(bag_id)
-    sig = _signals(bag_id)
+    sig = load_signals(bag_id)
     t = sig["t_s"]
     candidates: dict[str, list] = {}
     if "accel_long_mps2" in m["signals"]:
         candidates["strong_decel"] = _local_minima(t, sig["accel_long_mps2"], HARD_DECEL_MPS2)
     if "speed_mps" in m["signals"]:
-        candidates["stopped_intervals"] = _intervals(t[sig["speed_mps"] < 0.3], 1.5 * float(t[1] - t[0]))
+        step = float(t[1] - t[0]) if len(t) > 1 else 0.0
+        candidates["stopped_intervals"] = _intervals(t[sig["speed_mps"] < 0.3], 1.5 * step)
     if "yaw_rate_dps" in m["signals"]:
         y = np.abs(sig["yaw_rate_dps"])
-        i = int(np.nanargmax(y))
-        candidates["max_yaw_rate"] = [{"t_s": _r(t[i]), "value": _r(sig["yaw_rate_dps"][i])}]
+        if np.isfinite(y).any():
+            i = int(np.nanargmax(np.where(np.isfinite(y), y, np.nan)))
+            candidates["max_yaw_rate"] = [{"t_s": _r(t[i]), "value": _r(sig["yaw_rate_dps"][i])}]
     return {
         "bag_id": bag_id,
         "duration_s": m["duration_s"],
@@ -134,7 +176,7 @@ def get_frames(bag_id: str, camera: str, start_s: float | None = None, end_s: fl
         raise ToolError(f"no camera frames in [{lo}, {hi}] s; cameras cover [{cw[0]}, {cw[1]}] s")
 
     t0, topic = m["start_ns"], CAMERA_TOPIC.format(camera)
-    stamps = _stamps(bag_id, topic, t0 + int(lo * 1e9), t0 + int(hi * 1e9) + 1)
+    stamps, sizes = _frame_stamps(bag_id, m, camera, t0 + int(lo * 1e9), t0 + int(hi * 1e9))
     if not stamps:
         raise ToolError(f"no frames for camera {camera!r} in [{lo}, {hi}] s")
     targets = np.linspace(stamps[0], stamps[-1], max_frames) if len(stamps) > max_frames else stamps
@@ -143,18 +185,21 @@ def get_frames(bag_id: str, camera: str, start_s: float | None = None, end_s: fl
     def target_of(t: int) -> str:
         return derived_uri(bag_id, "frames", camera, f"{round((t - t0) / 1e6):08d}_{max_side}.jpg")
 
-    images = {t: storage.read_bytes(target_of(t)) for t in chosen if storage.exists(target_of(t))}
-    missing = set(chosen) - set(images)
+    rendered = {}
+    missing = {t for t in chosen if not storage.exists(target_of(t))}
     if missing:
         with storage.open_uri(bag_uri(bag_id)) as f:
             for _s, _c, msg in reader(f).iter_messages(topics=[topic], starting_at=min(missing),
                                                        ending_before=max(missing) + 1, log_time_order=True):
                 if msg.log_time in missing:
-                    images[msg.log_time] = jpeg_thumbnail(CompressedImage.FromString(msg.data).data, max_side)
-                    storage.write_bytes(target_of(msg.log_time), images[msg.log_time])
+                    rendered[msg.log_time] = jpeg_thumbnail(CompressedImage.FromString(msg.data).data, max_side)
+                    storage.write_bytes(target_of(msg.log_time), rendered[msg.log_time])
     frames = []
     for t in chosen:
-        w, h = Image.open(io.BytesIO(images[t])).size
+        if t in sizes:
+            w, h = thumbnail_size(*sizes[t], max_side)
+        else:   # index v1 has no frame sizes: read the rendered JPEG
+            w, h = Image.open(io.BytesIO(rendered.get(t) or storage.read_bytes(target_of(t)))).size
         frames.append({"kind": "frame", "camera": camera, "t_s": round((t - t0) / 1e9, 3), "uri": target_of(t),
                        "width": w, "height": h})
     return {"camera": camera, "window_s": [lo, hi], "frames_in_window": len(stamps), "frames": frames}
@@ -168,6 +213,7 @@ def _render_bev(pts: np.ndarray, range_m: float, px: int = 800) -> bytes:
     c = px / 2
     keep = (np.abs(pts[:, 0]) < range_m) & (np.abs(pts[:, 1]) < range_m)
     p = pts[keep]
+    p = p[np.argsort(p[:, 2], kind="stable")]   # higher points are drawn last, on top
     col = np.clip(c - p[:, 1] * scale, 0, px - 1).astype(int)   # +y (left) -> left of image
     row = np.clip(c - p[:, 0] * scale, 0, px - 1).astype(int)   # +x (forward) -> up
     z = np.clip((p[:, 2] + 2.0) / 5.0, 0, 1) * (len(_BEV_COLORS) - 1)
@@ -195,23 +241,29 @@ def get_lidar_bev(bag_id: str, t_s: float, range_m: float = 40.0) -> dict:
     range_m = float(max(10.0, min(float(range_m), 80.0)))
     t0 = m["start_ns"]
     want = t0 + int(float(t_s) * 1e9)
-    stamps = _stamps(bag_id, LIDAR_TOPIC)
-    if not stamps:
+    if _has_stamp_index(m):
+        stamps = _read_index(bag_id, "lidar.parquet").column("t_ns").to_numpy()
+    else:
+        stamps = np.array(_stamps(bag_id, LIDAR_TOPIC), dtype=np.int64)
+    if not len(stamps):
         raise ToolError("this bag has no LiDAR messages")
-    near = min(stamps, key=lambda s: abs(s - want))
+    near = int(stamps[np.argmin(np.abs(stamps - want))])
     actual = round((near - t0) / 1e9, 3)
-    target = derived_uri(bag_id, "bev", f"{round(actual * 1000):08d}_{int(range_m)}m.jpg")
-    dt = int(LIDAR_MERGE_S * 1e9)
-    clouds = []
-    with storage.open_uri(bag_uri(bag_id)) as f:
-        for _topic, _t, msg in iter_messages(f, [LIDAR_TOPIC], near - dt, near + dt + 1):
-            clouds.append(pointcloud_xyzi(msg))
-    pts = np.concatenate(clouds)
-    if not storage.exists(target):
+    target = derived_uri(bag_id, "bev", f"{round(actual * 1000):08d}_{range_m:g}m.jpg")
+    counts_uri = target.removesuffix(".jpg") + ".json"
+    if storage.exists(counts_uri):   # written after the image
+        counts = json.loads(storage.read_bytes(counts_uri))
+    else:
+        dt = int(LIDAR_MERGE_S * 1e9)
+        with storage.open_uri(bag_uri(bag_id)) as f:
+            clouds = [pointcloud_xyzi(msg) for _topic, _t, msg in
+                      iter_messages(f, [LIDAR_TOPIC], near - dt, near + dt + 1)]
+        pts = np.concatenate(clouds) if clouds else np.empty((0, 4), np.float32)
         storage.write_bytes(target, _render_bev(pts, range_m))
+        counts = {"points": len(pts), "points_in_range": int((np.hypot(pts[:, 0], pts[:, 1]) < range_m).sum())}
+        storage.write_bytes(counts_uri, json.dumps(counts).encode())
     return {
-        "kind": "bev", "t_s": actual, "uri": target, "range_m": range_m, "points": len(pts),
-        "points_in_range": int((np.hypot(pts[:, 0], pts[:, 1]) < range_m).sum()),
+        "kind": "bev", "t_s": actual, "uri": target, "range_m": range_m, **counts,
         "note": "points come only from the sensors' fields of view; empty sectors are not free space",
     }
 
@@ -226,7 +278,7 @@ def get_vehicle_signals(bag_id: str, signals: list[str] | None = None, start_s: 
     if bad:
         raise ToolError(f"signals {bad} not available; available: {allowed}")
     lo, hi = _window(m, start_s, end_s)
-    sig = _signals(bag_id)
+    sig = load_signals(bag_id)
     sel = (sig["t_s"] >= lo - 1e-6) & (sig["t_s"] <= hi + 1e-6)
     t = sig["t_s"][sel]
     if len(t) == 0:
@@ -236,38 +288,47 @@ def get_vehicle_signals(bag_id: str, signals: list[str] | None = None, start_s: 
     for s in names:
         v = sig[s][sel]
         series[s] = [_r(x, 3) for x in v[idx]]
-        stats[s] = {"min": _r(v.min(), 3), "t_min": _r(t[v.argmin()]), "max": _r(v.max(), 3),
-                    "t_max": _r(t[v.argmax()]), "mean": _r(v.mean(), 3)}
+        v = np.where(np.isfinite(v), v, np.nan)
+        if np.isnan(v).all():   # signal not sampled in this window
+            stats[s] = dict.fromkeys(("min", "t_min", "max", "t_max", "mean"))
+            continue
+        i, j = int(np.nanargmin(v)), int(np.nanargmax(v))
+        stats[s] = {"min": _r(v[i], 3), "t_min": _r(t[i]), "max": _r(v[j], 3), "t_max": _r(t[j]),
+                    "mean": _r(np.nanmean(v), 3)}
     return {"kind": "signal", "window_s": [lo, hi], "t_s": [_r(x) for x in t[idx]], "series": series, "stats": stats}
 
 
 def get_ego_trajectory(bag_id: str, start_s: float | None = None, end_s: float | None = None,
                        max_points: int = 20) -> dict:
-    """Ego path in a frame aligned with the initial heading: x forward, y left (metres)."""
+    """Ego path in a frame aligned with the initial heading: x forward, y left (metres).
+
+    heading_change_deg accumulates the turning along the path (+ left), so a U-turn reads about 180.
+    """
     m = manifest(bag_id)
     if "x_m" not in m["signals"]:
         raise ToolError("this bag has no GNSS track")
     lo, hi = _window(m, start_s, end_s)
-    sig = _signals(bag_id)
+    sig = load_signals(bag_id)
     sel = (sig["t_s"] >= lo - 1e-6) & (sig["t_s"] <= hi + 1e-6)
     t, x, y = sig["t_s"][sel], sig["x_m"][sel], sig["y_m"][sel]
+    ok = np.isfinite(x) & np.isfinite(y)
+    t, x, y = t[ok], x[ok], y[ok]
     if len(t) < 2:
         raise ToolError(f"not enough samples in [{lo}, {hi}] s")
     seg = np.hypot(np.diff(x), np.diff(y))
     dist = float(seg.sum())
-    # Initial heading from the first ~3 m of travel (GNSS jitter makes single steps noisy).
-    # Headings from the first / last ~3 m of travel (single GNSS steps are noisy).
+    # Headings are taken over >= ~3 m of travel (GNSS jitter makes single steps noisy).
     cum = np.concatenate([[0.0], np.cumsum(seg)])
     i0 = min(int(np.searchsorted(cum, 3.0)), len(x) - 1)
-    i1 = max(int(np.searchsorted(cum, dist - 3.0)) - 1, 0)
     h0 = math.atan2(y[i0] - y[0], x[i0] - x[0]) if dist > 0.5 else 0.0
     dx, dy = x - x[0], y - y[0]
     fx = dx * math.cos(h0) + dy * math.sin(h0)
     fy = -dx * math.sin(h0) + dy * math.cos(h0)
     heading_change = None
     if dist > 10.0:
-        h1 = math.atan2(y[-1] - y[i1], x[-1] - x[i1])
-        heading_change = _r(math.degrees((h1 - h0 + math.pi) % (2 * math.pi) - math.pi), 1)
+        k = np.unique(np.searchsorted(cum, np.linspace(0.0, dist, int(dist // 3.0) + 1)).clip(0, len(x) - 1))
+        h = np.unwrap(np.arctan2(np.diff(y[k]), np.diff(x[k])))
+        heading_change = _r(math.degrees(h[-1] - h[0]), 1)
     idx = np.unique(np.linspace(0, len(t) - 1, min(len(t), max(2, min(int(max_points), 100)))).astype(int))
     return {
         "kind": "trajectory", "window_s": [lo, hi], "distance_m": _r(dist, 1),
