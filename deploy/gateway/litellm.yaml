@@ -7,12 +7,16 @@
 #   LITELLM_MASTER_KEY=sk-... litellm --config litellm.yaml --host 0.0.0.0 --port 8000
 # LiteLLM refuses to start without a master key. Workers send it (or, with a database, a virtual key
 # carrying its own budget) as MODEL_GATEWAY_API_KEY from the Secret model-gateway-key (deploy/k8s/aap.yaml).
+# LiteLLM does not know the deployment's model, so its spend tracking (and the budgets built on it) needs
+# the per-token prices below; keep them in line with price_per_mtok in gateway.yaml.
 model_list:
   - model_name: annotator-vlm
     litellm_params:
       model: azure/${FOUNDRY_DEPLOYMENT}
       api_base: ${FOUNDRY_ENDPOINT}
       api_version: v1
+      input_cost_per_token: 3.0e-7
+      output_cost_per_token: 1.2e-6
       tpm: 4500000
       rpm: 4500
   - model_name: judge-llm
@@ -20,6 +24,8 @@ model_list:
       model: azure/${FOUNDRY_DEPLOYMENT}
       api_base: ${FOUNDRY_ENDPOINT}
       api_version: v1
+      input_cost_per_token: 3.0e-7
+      output_cost_per_token: 1.2e-6
       tpm: 500000
       rpm: 500
 general_settings:

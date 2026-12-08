@@ -24,10 +24,12 @@
             "required": ["source", "t_s"],
             "properties": {
               "source": {"enum": ["frame", "bev", "signal"]},
-              "camera": {"type": "string", "description": "frame only: camera name"},
+              "camera": {"type": "string", "description": "frame only (required): camera name"},
               "t_s": {"type": "number", "minimum": 0, "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"},
               "end_s": {"type": "number", "minimum": 0, "description": "signal only: window end"}
-            }
+            },
+            "if": {"properties": {"source": {"const": "frame"}}},
+            "then": {"required": ["camera"]}
           }
         }
       }
@@ -63,10 +65,12 @@
               "required": ["source", "t_s"],
               "properties": {
                 "source": {"enum": ["frame", "bev", "signal"]},
-                "camera": {"type": "string", "description": "frame only: camera name"},
+                "camera": {"type": "string", "description": "frame only (required): camera name"},
                 "t_s": {"type": "number", "minimum": 0, "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"},
                 "end_s": {"type": "number", "minimum": 0, "description": "signal only: window end"}
-              }
+              },
+              "if": {"properties": {"source": {"const": "frame"}}},
+              "then": {"required": ["camera"]}
             }
           }
         }

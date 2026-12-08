@@ -8,38 +8,42 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 _ENV_REF = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
 
 
 def expand_env(text: str) -> str:
+    """Shell semantics: ${VAR:-default} uses the default when VAR is unset or empty; ${VAR} must be set."""
     def repl(m: re.Match[str]) -> str:
         name, default = m.group(1), m.group(2)
-        if name in os.environ:
-            return os.environ[name]
+        value = os.environ.get(name)
         if default is not None:
-            return default
-        raise KeyError(f"environment variable {name} is referenced by the gateway config but not set")
+            return value or default
+        if value is None:
+            raise KeyError(f"environment variable {name} is referenced by the gateway config but not set")
+        return value
 
     return _ENV_REF.sub(repl, text)
 
 
 class Limits(BaseModel):
-    tpm: int | None = None
-    rpm: int | None = None
-    max_concurrency: int = 64
+    tpm: int | None = Field(default=None, gt=0)
+    rpm: int | None = Field(default=None, gt=0)
+    max_concurrency: int = Field(default=64, ge=1)
 
 
 class Price(BaseModel):
     """USD per million tokens."""
 
-    input: float = 0.0
-    cached_input: float = 0.0
-    output: float = 0.0
+    input: float = Field(default=0.0, ge=0)
+    cached_input: float = Field(default=0.0, ge=0)
+    output: float = Field(default=0.0, ge=0)
 
 
 class AliasConfig(BaseModel):
+    # azure_foundry and openai_compatible take the same code path (OpenAI Chat Completions); the label
+    # documents the upstream, and `auth` decides how the gateway authenticates to it.
     backend: Literal["azure_foundry", "openai_compatible", "mock"]
     model: str
     base_url: str | None = None
@@ -47,15 +51,23 @@ class AliasConfig(BaseModel):
     api_key_env: str | None = None
     limits: Limits = Field(default_factory=Limits)
     price_per_mtok: Price = Field(default_factory=Price)
-    timeout_s: float = 180.0
+    timeout_s: float = Field(default=180.0, gt=0)
     mock: dict = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _check(self) -> AliasConfig:
+        if self.backend != "mock" and not self.base_url:
+            raise ValueError(f"backend {self.backend} requires base_url")
+        if self.auth == "api_key" and not self.api_key_env:
+            raise ValueError("auth api_key requires api_key_env")
+        return self
 
 
 class GatewayConfig(BaseModel):
     aliases: dict[str, AliasConfig]
-    budget_usd: float | None = None
+    budget_usd: float | None = Field(default=None, ge=0)
     state_file: str | None = None
-    max_retries: int = 3
+    max_retries: int = Field(default=3, ge=0)
     entra_scope: str = "https://cognitiveservices.azure.com/.default"
 
 

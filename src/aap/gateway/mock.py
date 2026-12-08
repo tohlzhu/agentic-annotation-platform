@@ -6,11 +6,11 @@ import asyncio
 import json
 import uuid
 
-from aap.gateway.limits import estimate_tokens
+from aap.gateway.limits import estimate_split
 
 
 def example_from_schema(schema: dict) -> object:
-    """Smallest instance that satisfies a simple JSON schema (enums, required props, min sizes)."""
+    """Smallest instance that satisfies a simple JSON schema (enums, required props, min sizes, if/then on consts)."""
     if "const" in schema:
         return schema["const"]
     if "enum" in schema:
@@ -22,12 +22,17 @@ def example_from_schema(schema: dict) -> object:
         typ = next((t for t in typ if t != "null"), "null")
     if typ == "object" or "properties" in schema:
         props = schema.get("properties", {})
-        return {k: example_from_schema(props[k]) for k in schema.get("required", []) if k in props}
+        out = {k: example_from_schema(props[k]) for k in schema.get("required", []) if k in props}
+        cond = (schema.get("if") or {}).get("properties", {})
+        if "then" in schema and all(k in out and out[k] == v.get("const") for k, v in cond.items()):
+            then = schema["then"].get("required", [])
+            out.update({k: example_from_schema(props[k]) for k in then if k in props})
+        return out
     if typ == "array":
         n = schema.get("minItems", 0)
         return [example_from_schema(schema.get("items", {})) for _ in range(n)]
     if typ == "string":
-        return "x" * schema.get("minLength", 4)
+        return "x" * schema.get("minLength", min(4, schema.get("maxLength", 4)))
     if typ in ("number", "integer"):
         lo = schema.get("minimum", 0)
         hi = schema.get("maximum", lo + 1)
@@ -73,7 +78,7 @@ async def mock_completion(body: dict, model: str, options: dict) -> dict:
     else:
         message["content"] = "mock response"
 
-    prompt_tokens = estimate_tokens({**body, "max_tokens": 0})
+    prompt_tokens = estimate_split(body)[0]
     completion_tokens = max(len(json.dumps(message)) // 4, 1)
     return {
         "id": f"chatcmpl-mock-{uuid.uuid4().hex[:12]}",

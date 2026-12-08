@@ -20,7 +20,7 @@
 | 文档 | 内容 |
 |---|---|
 | [docs/design.md](docs/design.md) | 需求理解、开源选型结论、架构、关键组件设计、PoC 实验计划、参考来源 |
-| [docs/poc-report.md](docs/poc-report.md) | PoC 实验结果（E1–E6，聚合指标）与实施中的发现 |
+| [docs/poc-report.md](docs/poc-report.md) | PoC 实验结果（两轮 E1–E6，聚合指标）与实施中的发现 |
 | [deploy/README.md](deploy/README.md) | 部署手册：Azure 资源、集群组件、模型网关的三种接法、数据准备、IDC 差异 |
 
 ## 架构一览
@@ -85,7 +85,7 @@ export AAP_PG_DSN=postgresql://postgres@127.0.0.1:55432/aap
 export AAP_ICEBERG_CATALOG_URI=postgresql+psycopg://postgres@127.0.0.1:55432/aap
 export AAP_TOOLS_URL=http://127.0.0.1:8002/mcp MODEL_GATEWAY_BASE_URL=http://127.0.0.1:8001/v1
 
-# 平台进程：mock 网关、MCP 工具、worker（默认同时服务 agent / eval / io 三个队列）
+# 平台进程：mock 网关、MCP 工具、worker（默认同时服务 control / agent / eval / io 四个队列）
 uv run aap gateway --config deploy/gateway/gateway-mock.yaml --port 8001 &
 uv run aap tools --port 8002 &
 uv run aap worker &
@@ -94,6 +94,10 @@ uv run aap worker &
 uv run aap prep --name demo --comma-chunk 1 --comma-limit 3
 uv run aap submit --batch-id demo --manifest manifests/demo.txt --recipe recipes/scene-event-tagging --wait
 uv run aap report --batch-id demo --recipe-version <submit 输出中的 recipe_version>
+
+# 事后复核：逐个接受或拒绝 needs_review 的任务，再重导出批次
+uv run aap review --task-id <task_id> --recipe-version <recipe_version> --accept
+uv run aap export --batch-id demo --recipe-version <recipe_version>
 ```
 
 接真实模型时，`MODEL_GATEWAY_BASE_URL` 有两种指法：

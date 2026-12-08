@@ -5,7 +5,12 @@ upserted into PostgreSQL (aap_results, also the run ledger) keyed by (task_id, r
 retried commit writes identical content and leaves the row untouched (`writes` counts real changes).
 Without AAP_PG_DSN (local runs) only the object is written.
 
-export: one Iceberg partition overwrite per (recipe_version, batch_id), so re-exporting is idempotent.
+A batch's membership is its plan (manifests/batches/{batch_id}/plan.json and the shard files written by
+plan_shards), not the ledger's batch_id column: a task finished by an earlier batch belongs to every batch
+that lists it, and re-running it under a new batch id does not take it away from the old one.
+
+export: one Iceberg partition overwrite per (recipe_version, batch_id), written in chunks inside a single
+transaction, so re-exporting is idempotent and memory stays bounded.
 """
 
 from __future__ import annotations
@@ -13,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from collections.abc import AsyncIterator
 from datetime import datetime
 
 import pyarrow as pa
@@ -54,7 +60,10 @@ SET bag_id = EXCLUDED.bag_id, batch_id = EXCLUDED.batch_id, status = EXCLUDED.st
 WHERE aap_results.record IS DISTINCT FROM EXCLUDED.record
 """
 
+EXPORT_CHUNK_ROWS = 10_000
+
 _pool: AsyncConnectionPool | None = None
+_pool_lock = asyncio.Lock()
 
 
 async def _db() -> AsyncConnectionPool | None:
@@ -62,18 +71,34 @@ async def _db() -> AsyncConnectionPool | None:
     dsn = os.environ.get("AAP_PG_DSN")
     if not dsn:
         return None
-    if _pool is None:
-        pool = AsyncConnectionPool(dsn, min_size=1, max_size=int(os.environ.get("AAP_PG_POOL", "10")), open=False)
-        await pool.open()
-        async with pool.connection() as conn:
-            await conn.execute("SELECT pg_advisory_xact_lock(7426001)")   # serialise DDL across workers
-            await conn.execute(DDL)
-        _pool = pool
+    async with _pool_lock:  # concurrent first commits must not each open a pool
+        if _pool is None:
+            pool = AsyncConnectionPool(dsn, min_size=1, max_size=int(os.environ.get("AAP_PG_POOL", "10")),
+                                       open=False)
+            await pool.open()
+            async with pool.connection() as conn:
+                await conn.execute("SELECT pg_advisory_xact_lock(7426001)")   # serialise DDL across workers
+                await conn.execute(DDL)
+            _pool = pool
     return _pool
 
 
 def result_uri(recipe_version: str, task_id: str) -> str:
-    return storage.uri("results", recipe_version, f"{task_id}.json")
+    storage.check_id(recipe_version, "recipe version")
+    return storage.uri("results", recipe_version, f"{storage.check_id(task_id, 'task id')}.json")
+
+
+def batch_prefix(batch_id: str) -> str:
+    return storage.uri("manifests", "batches", storage.check_id(batch_id, "batch id"))
+
+
+def shard_uri(prefix: str, index: int) -> str:
+    """Pure (no environment access), so workflow code can build shard paths from a planned prefix."""
+    return f"{prefix}/shard-{index:05d}.txt"
+
+
+def batch_plan(batch_id: str) -> dict:
+    return json.loads(storage.read_bytes(f"{batch_prefix(batch_id)}/plan.json"))
 
 
 async def commit(record: dict) -> dict:
@@ -90,20 +115,39 @@ async def commit(record: dict) -> dict:
     return {"uri": target, "changed": changed}
 
 
-async def batch_records(batch_id: str, recipe_version: str) -> list[dict]:
+async def apply_review(task_id: str, recipe_version: str, decision: dict) -> dict:
+    """Post-hoc review of a finished task: a needs_review (or already reviewed) record becomes accepted or
+    rejected. Re-export the batch afterwards to update the lake."""
+    record = json.loads(await asyncio.to_thread(storage.read_bytes, result_uri(recipe_version, task_id)))
+    if record["status"] != "needs_review" and not record.get("review"):
+        raise ValueError(f"task {task_id} is {record['status']}; only needs_review tasks can be reviewed")
+    record = {**record, "status": "accepted" if decision["accept"] else "rejected", "review": decision}
+    return {"status": record["status"], **await commit(record)}
+
+
+def _read_results(recipe_version: str, task_ids: list[str]) -> list[dict]:
+    out = []
+    for task_id in task_ids:
+        try:
+            out.append(json.loads(storage.read_bytes(result_uri(recipe_version, task_id))))
+        except FileNotFoundError:
+            pass  # not run (yet)
+    return out
+
+
+async def batch_records(batch_id: str, recipe_version: str) -> AsyncIterator[list[dict]]:
+    """Results of the batch's planned tasks, one list per shard; tasks without a result are skipped."""
+    plan = await asyncio.to_thread(batch_plan, batch_id)
     pool = await _db()
-    if pool is not None:
+    for index in range(plan["n_shards"]):
+        task_ids = await asyncio.to_thread(storage.read_lines, shard_uri(plan["shard_prefix"], index))
+        if pool is None:
+            yield await asyncio.to_thread(_read_results, recipe_version, task_ids)
+            continue
         async with pool.connection() as conn:
-            cur = await conn.execute("SELECT record FROM aap_results WHERE batch_id = %s AND recipe_version = %s "
-                                     "ORDER BY task_id", (batch_id, recipe_version))
-            return [r[0] for r in await cur.fetchall()]
-
-    def scan() -> list[dict]:
-        root = storage.uri("results", recipe_version)
-        recs = [json.loads(storage.read_bytes(f"{root}/{name}")) for name in storage.listdir(root)]
-        return [r for r in recs if r.get("batch_id") == batch_id]
-
-    return await asyncio.to_thread(scan)
+            cur = await conn.execute("SELECT record FROM aap_results WHERE recipe_version = %s AND task_id = ANY(%s) "
+                                     "ORDER BY task_id", (recipe_version, task_ids))
+            yield [r[0] for r in await cur.fetchall()]
 
 
 _COLUMNS = [  # (name, iceberg type, required)
@@ -121,12 +165,12 @@ PARTITION_SPEC = PartitionSpec(*(PartitionField(source_id=SCHEMA.find_field(name
                                  for i, name in enumerate(("recipe_version", "batch_id"))))
 
 
-def _row(r: dict) -> dict:
+def _row(r: dict, batch_id: str) -> dict:
     agent, judge = r["usage"].get("agent") or {}, r["usage"].get("eval") or {}
     tokens = {k: agent.get(k, 0) + judge.get(k, 0) for k in ("calls", "prompt_tokens", "cached_tokens",
                                                               "completion_tokens")}
     return {
-        "task_id": r["task_id"], "recipe_version": r["recipe_version"], "batch_id": r["batch_id"],
+        "task_id": r["task_id"], "recipe_version": r["recipe_version"], "batch_id": batch_id,
         "bag_id": r["bag_id"], "status": r["status"], "verdict": (r.get("evaluation") or {}).get("verdict"),
         "attempts": r["attempts"], "steps": r["steps"], "images": r["images"], "tool_calls": len(r["tool_log"]),
         "model_calls": tokens["calls"], "prompt_tokens": tokens["prompt_tokens"],
@@ -146,16 +190,35 @@ def _catalog() -> SqlCatalog:
     return SqlCatalog("aap", **props)
 
 
-def _write_lake(batch_id: str, recipe_version: str, records: list[dict]) -> dict:
+def _lake_table():
     catalog = _catalog()
     catalog.create_namespace_if_not_exists("aap")
-    table = catalog.create_table_if_not_exists("aap.results", schema=SCHEMA, partition_spec=PARTITION_SPEC)
-    df = pa.Table.from_pylist([_row(r) for r in records], schema=SCHEMA.as_arrow())
-    table.overwrite(df, overwrite_filter=And(EqualTo("recipe_version", recipe_version), EqualTo("batch_id", batch_id)))
-    snap = table.current_snapshot()
-    return {"table": "aap.results", "rows": df.num_rows, "snapshot_id": snap.snapshot_id if snap else None}
+    return catalog.create_table_if_not_exists("aap.results", schema=SCHEMA, partition_spec=PARTITION_SPEC)
 
 
 async def export_batch(batch_id: str, recipe_version: str) -> dict:
-    records = await batch_records(batch_id, recipe_version)
-    return await asyncio.to_thread(_write_lake, batch_id, recipe_version, records)
+    plan = await asyncio.to_thread(batch_plan, batch_id)
+    table = await asyncio.to_thread(_lake_table)
+    tx = table.transaction()
+    where = And(EqualTo("recipe_version", recipe_version), EqualTo("batch_id", batch_id))
+    rows, written, buf = 0, False, []
+
+    async def flush() -> None:
+        nonlocal rows, written, buf
+        df = pa.Table.from_pylist(buf, schema=SCHEMA.as_arrow())
+        if written:
+            await asyncio.to_thread(tx.append, df)
+        else:  # the first write replaces the batch's partition
+            await asyncio.to_thread(tx.overwrite, df, overwrite_filter=where)
+        rows, written, buf = rows + df.num_rows, True, []
+
+    async for records in batch_records(batch_id, recipe_version):
+        buf += [_row(r, batch_id) for r in records]
+        if len(buf) >= EXPORT_CHUNK_ROWS:
+            await flush()
+    if buf or not written:
+        await flush()
+    table = await asyncio.to_thread(tx.commit_transaction)
+    snap = table.current_snapshot()
+    return {"table": "aap.results", "rows": rows, "missing": plan["n_tasks"] - rows,
+            "snapshot_id": snap.snapshot_id if snap else None}

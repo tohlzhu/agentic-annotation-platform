@@ -45,10 +45,13 @@ def prepare(item: dict, force: bool = False) -> dict:
         return {"bag_id": bag_id, "status": "skipped"}
     t0 = time.time()
     try:
-        if force and storage.exists(derived_uri(bag_id)):
-            # Cached frames / BEV renders belong to the previous conversion.
-            fs, path = storage.fs_and_path(derived_uri(bag_id))
-            fs.rm(path, recursive=True)
+        if force:
+            # The old index goes first (its manifest marks the bag as prepared, even if this conversion
+            # fails); cached frames / BEV renders belong to the previous conversion.
+            for target in (index_uri(bag_id, "manifest.json"), storage.uri("index", bag_id), derived_uri(bag_id)):
+                if storage.exists(target):
+                    fs, path = storage.fs_and_path(target)
+                    fs.rm(path, recursive=True)
         with tempfile.TemporaryDirectory(prefix="aap-prep-") as tmp:
             local = os.path.join(tmp, "bag.mcap")
             with open(local, "wb") as out:
@@ -110,7 +113,8 @@ def main(argv: list[str] | None = None) -> int:
     t0 = time.time()
     results = (run_ray if args.ray else run_local)(items, args.force, args.workers)
     ok = sorted(r["bag_id"] for r in results if r["status"] != "failed")
-    storage.write_bytes(storage.uri("manifests", f"{args.name}.txt"), ("\n".join(ok) + "\n").encode())
+    if ok:   # an all-failed run keeps the previous manifest
+        storage.write_bytes(storage.uri("manifests", f"{args.name}.txt"), ("\n".join(ok) + "\n").encode())
     for r in results:
         if r["status"] == "failed":
             print(json.dumps(r), file=sys.stderr)

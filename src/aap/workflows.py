@@ -4,14 +4,22 @@
   Workflow id `bag/{recipe_version}/{task_id}`; a task that already completed is never redone, a
   failed one may be re-run (ALLOW_DUPLICATE_FAILED_ONLY). task_id is a bag id, or `bag_id~k` for
   replicas of the same bag in load tests.
-- ShardWorkflow: a sliding window of BagWorkflows over one shard manifest.
+- ShardWorkflow: a sliding window of BagWorkflows over one shard manifest. A task that fails with
+  BudgetExhausted (the gateway's spend cap) is not a task failure: it goes back into the queue and the
+  shard pauses itself and its batch until `aap resume`.
 - BatchWorkflow: plan shards, run them a few at a time, continue-as-new every `shards_per_run`
   shards, export the batch to Iceberg at the end. pause / resume signals, progress query.
+
+Batch and shard workflows run on the control queue, bag workflows and the agent graph on the agent queue.
+The batch pushes its pause state to running shards as {"paused", "gen"}; a shard applies only a newer
+generation, so signals that overtake each other cannot leave a shard paused after a resume. A shard or
+batch fails if a child fails unexpectedly; failed bags are counted, not raised.
 """
 
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from datetime import timedelta
 
 from temporalio import workflow
@@ -25,13 +33,16 @@ from temporalio.exceptions import (
 )
 
 with workflow.unsafe.imports_passed_through():
+    from langgraph.errors import GraphRecursionError
     from temporalio.langgraph import graph
 
-    from aap import activities, evaluator, llm, recipes
+    from aap import activities, evaluator, llm, recipes, results, telemetry
     from aap.agent.graph import GRAPH_NAME, reply_to_calls
 
-AGENT_QUEUE, EVAL_QUEUE, IO_QUEUE = "agent", "eval", "io"
-_IO_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=60))
+CONTROL_QUEUE, AGENT_QUEUE, EVAL_QUEUE, IO_QUEUE = "control", "agent", "eval", "io"
+# About 15 minutes of retries; a missing file or setting is not going to appear by retrying.
+_IO_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_interval=timedelta(seconds=60),
+                        maximum_attempts=20, non_retryable_error_types=["FileNotFoundError", "KeyError", "ValueError"])
 _EVAL_RETRY = RetryPolicy(initial_interval=timedelta(seconds=2), maximum_interval=timedelta(seconds=60),
                           maximum_attempts=6)
 
@@ -39,6 +50,18 @@ _EVAL_RETRY = RetryPolicy(initial_interval=timedelta(seconds=2), maximum_interva
 def _error_of(e: BaseException) -> dict:
     cause = e.cause if isinstance(e, ActivityError) and e.cause else e
     return {"type": getattr(cause, "type", None) or type(cause).__name__, "message": str(cause)[:500]}
+
+
+def _positive(inp: dict, key: str, default: int) -> int:
+    value = inp.get(key, default)
+    if not isinstance(value, int) or value < 1:
+        raise ApplicationError(f"{key} must be a positive integer, got {value!r}", type="InvalidInput",
+                               non_retryable=True)
+    return value
+
+
+def _budget_exhausted(e: ChildWorkflowError) -> bool:
+    return isinstance(e.cause, ApplicationError) and e.cause.type == "BudgetExhausted"
 
 
 @workflow.defn
@@ -61,16 +84,18 @@ class BagWorkflow:
         info = workflow.info()
         started = workflow.now()
         task_id, rv = inp["task_id"], inp["recipe_version"]
-        recipe = recipes.get(rv)
         bag_id = task_id.split("~", 1)[0]
         state: dict = {"task_id": task_id, "bag_id": bag_id, "recipe_version": rv}
-        evaluation, eval_usage, error, attempts = None, {}, None, 0
+        recipe, evaluation, eval_usage, error, attempts = None, None, {}, None, 0
         try:
+            recipe = recipes.get(rv)
             g = graph(GRAPH_NAME).compile()
             while True:
                 attempts += 1
                 self._phase = "agent"
-                state = await g.ainvoke(state, {"recursion_limit": 60})
+                # Each step is a call_model and a call_tools superstep; observe, finalize and repair fit the slack.
+                limit = 2 * (state.get("max_steps") or recipe["budget"]["max_steps"]) + 10
+                state = await g.ainvoke(state, {"recursion_limit": limit})
                 if state["status"] != "submitted":
                     status = "invalid"
                     break
@@ -79,18 +104,22 @@ class BagWorkflow:
                     activities.evaluate_annotation,
                     {"task_id": task_id, "bag_id": bag_id, "recipe_version": rv, "attempt": attempts,
                      "annotation": state["annotation"], "evidence": state["evidence"]},
-                    task_queue=EVAL_QUEUE, start_to_close_timeout=timedelta(minutes=3), retry_policy=_EVAL_RETRY)
+                    # A dispatch can be lost while Temporal's store is slow: the attempt counts as started but
+                    # no worker runs it. The heartbeat timeout retries it after 30 s instead of 3 minutes.
+                    task_queue=EVAL_QUEUE, start_to_close_timeout=timedelta(minutes=3),
+                    heartbeat_timeout=timedelta(seconds=30), retry_policy=_EVAL_RETRY)
                 eval_usage = llm.add_usage(eval_usage, evaluation["usage"])
                 if evaluation["verdict"] == evaluator.RETRY:
                     # One more agent pass with the evaluator's feedback and a few extra turns.
                     state = {**state, "messages": [*state["messages"],
                                                    *reply_to_calls(state["messages"][-1], evaluator.feedback(evaluation))],
                              "max_steps": state["steps"] + recipe["budget"]["retry_extra_steps"],
-                             "force_submit": False, "repairs": 0, "annotation": None, "status": ""}
+                             "force_submit": False, "repairs": 0, "annotation": None, "status": "", "retrying": True}
+                    evaluation = None
                     continue
                 status = "accepted" if evaluation["verdict"] == evaluator.ACCEPT else await self._review(inp)
                 break
-        except (ActivityError, ApplicationError) as e:
+        except (ActivityError, ApplicationError, GraphRecursionError) as e:
             status, error = "failed", _error_of(e)
 
         self._phase = "commit"
@@ -102,7 +131,8 @@ class BagWorkflow:
             "errors": state.get("errors") or [], "error": error, "evaluation": evaluation, "review": self._decision,
             "steps": state.get("steps", 0), "images": state.get("images", 0), "tool_log": state.get("tool_log", []),
             "evidence": state.get("evidence", []), "usage": {"agent": agent_usage, "eval": eval_usage},
-            "model_alias": recipe["model_alias"], "workflow_id": info.workflow_id, "run_id": info.run_id,
+            "model_alias": recipe["model_alias"] if recipe else None, "workflow_id": info.workflow_id,
+            "run_id": info.run_id, "trace_id": telemetry.trace_id(info.workflow_id, info.run_id),
             "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "elapsed_s": round((finished - started).total_seconds(), 3),
         }
@@ -112,7 +142,8 @@ class BagWorkflow:
         if status == "failed":
             # Fail the workflow (after recording why) so that re-submitting the batch retries this task.
             raise ApplicationError(f"task {task_id} failed: {error['type']}: {error['message']}",
-                                   type="TaskFailed", non_retryable=True)
+                                   type="BudgetExhausted" if error["type"] == "BudgetExhausted" else "TaskFailed",
+                                   non_retryable=True)
         return {"status": status, "usage": llm.add_usage(agent_usage, eval_usage)}
 
     async def _review(self, inp: dict) -> str:
@@ -136,21 +167,22 @@ def _merge(totals: dict, part: dict) -> dict:
 
 @workflow.defn
 class ShardWorkflow:
-    def __init__(self) -> None:
-        self._paused = False
+    @workflow.init
+    def __init__(self, inp: dict) -> None:
+        self._paused = inp.get("paused", False)
+        self._gen = inp.get("gen", 0)
+        self._queue: deque[str] = deque()
         self._totals: dict = {"counts": {}, "usage": {}}
 
     @workflow.signal
-    def pause(self) -> None:
-        self._paused = True
-
-    @workflow.signal
-    def resume(self) -> None:
-        self._paused = False
+    def set_paused(self, state: dict) -> None:
+        """{"paused": bool, "gen": int} from the batch; older generations are ignored."""
+        if state["gen"] > self._gen:
+            self._paused, self._gen = state["paused"], state["gen"]
 
     @workflow.query
     def progress(self) -> dict:
-        return {**self._totals, "paused": self._paused}
+        return {**self._totals, "paused": self._paused, "queued": len(self._queue)}
 
     async def _bag(self, task_id: str, inp: dict) -> None:
         rv = inp["recipe_version"]
@@ -163,50 +195,77 @@ class ShardWorkflow:
             part = {"counts": {res["status"]: 1}, "usage": res["usage"]}
         except WorkflowAlreadyStartedError:
             part = {"counts": {"already_done": 1}, "usage": {}}
-        except ChildWorkflowError:
+        except ChildWorkflowError as e:
+            if _budget_exhausted(e):
+                self._queue.appendleft(task_id)  # its failed run may be re-run (ALLOW_DUPLICATE_FAILED_ONLY)
+                await self._pause_for_budget()
+                return
             part = {"counts": {"failed": 1}, "usage": {}}
         self._totals = _merge(self._totals, part)
+
+    async def _pause_for_budget(self) -> None:
+        if self._paused:
+            return
+        self._paused = True
+        workflow.logger.warning("model budget exhausted: pausing; raise the gateway budget, then `aap resume`")
+        parent = workflow.info().parent
+        if parent:
+            try:
+                await workflow.get_external_workflow_handle(parent.workflow_id).signal(BatchWorkflow.pause)
+            except FailureError:
+                workflow.logger.warning("could not pause batch %s", parent.workflow_id)
 
     @workflow.run
     async def run(self, inp: dict) -> dict:
         task_ids = await workflow.execute_activity(activities.load_shard, inp["shard_uri"], task_queue=IO_QUEUE,
                                                    start_to_close_timeout=timedelta(minutes=1),
                                                    retry_policy=_IO_RETRY)
+        self._queue.extend(task_ids)
         window = inp.get("bag_window", 50)
         pending: list[asyncio.Task] = []  # a list, not a set: iteration order must replay identically
-        for task_id in task_ids:
-            await workflow.wait_condition(lambda: not self._paused)
-            if len(pending) >= window:
-                _done, pending = await workflow.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            pending.append(asyncio.create_task(self._bag(task_id, inp)))
-        if pending:
-            await workflow.wait(pending)
+        while self._queue or pending:
+            if self._queue and len(pending) < window:
+                await workflow.wait_condition(lambda: not self._paused)
+                pending.append(asyncio.create_task(self._bag(self._queue.popleft(), inp)))
+            else:
+                done, pending = await workflow.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    t.result()
         return {**self._totals, "tasks": len(task_ids)}
 
 
 @workflow.defn
 class BatchWorkflow:
-    def __init__(self) -> None:
-        self._paused = False
+    @workflow.init
+    def __init__(self, inp: dict) -> None:
+        self._paused = inp.get("paused", False)
+        self._gen = inp.get("gen", 0)
         self._running: dict[str, workflow.ChildWorkflowHandle] = {}
         self._state: dict = {}
 
-    async def _signal_shards(self, signal) -> None:
+    def _pause_state(self) -> dict:
+        return {"paused": self._paused, "gen": self._gen}
+
+    @staticmethod
+    async def _send(handle: workflow.ChildWorkflowHandle, state: dict) -> None:
+        try:
+            await handle.signal(ShardWorkflow.set_paused, state)
+        except FailureError:
+            pass  # the shard completed in the meantime
+
+    async def _set_paused(self, paused: bool) -> None:
+        self._paused, self._gen = paused, self._gen + 1
+        state = self._pause_state()
         for wid in sorted(self._running):
-            try:
-                await self._running[wid].signal(signal)
-            except FailureError:
-                pass  # the shard completed in the meantime
+            await self._send(self._running[wid], state)
 
     @workflow.signal
     async def pause(self) -> None:
-        self._paused = True
-        await self._signal_shards(ShardWorkflow.pause)
+        await self._set_paused(True)
 
     @workflow.signal
     async def resume(self) -> None:
-        self._paused = False
-        await self._signal_shards(ShardWorkflow.resume)
+        await self._set_paused(False)
 
     @workflow.query
     def progress(self) -> dict:
@@ -215,16 +274,17 @@ class BatchWorkflow:
     async def _shard(self, index: int, inp: dict) -> None:
         batch_id = inp["batch_id"]
         wid = f"shard/{batch_id}/{index:05d}"
+        sent = self._pause_state()
         handle = await workflow.start_child_workflow(
             ShardWorkflow.run, {"batch_id": batch_id, "recipe_version": inp["recipe_version"],
-                                "shard_uri": activities.shard_uri(batch_id, index),
+                                "shard_uri": results.shard_uri(self._state["shard_prefix"], index),
                                 "bag_window": inp.get("bag_window", 50),
-                                "review_wait_s": inp.get("review_wait_s", 0)},
-            id=wid, task_queue=AGENT_QUEUE)
+                                "review_wait_s": inp.get("review_wait_s", 0), **sent},
+            id=wid, task_queue=CONTROL_QUEUE)
         self._running[wid] = handle
         try:
-            if self._paused:  # paused while the shard was starting
-                await handle.signal(ShardWorkflow.pause)
+            if self._gen != sent["gen"]:  # paused or resumed while the shard was starting
+                await self._send(handle, self._pause_state())
             res = await handle
         finally:
             del self._running[wid]
@@ -232,31 +292,35 @@ class BatchWorkflow:
 
     @workflow.run
     async def run(self, inp: dict) -> dict:
+        concurrency, per_run = _positive(inp, "shard_concurrency", 2), _positive(inp, "shards_per_run", 20)
+        _positive(inp, "bag_window", 50)
         self._state = inp.get("state") or {}
         if not self._state:
             plan = await workflow.execute_activity(
                 activities.plan_shards, {"batch_id": inp["batch_id"], "manifest_uri": inp["manifest_uri"],
-                                         "shard_size": inp.get("shard_size", 500)},
+                                         "shard_size": _positive(inp, "shard_size", 500)},
                 task_queue=IO_QUEUE, start_to_close_timeout=timedelta(minutes=10), retry_policy=_IO_RETRY)
             self._state = {**plan, "next_shard": 0, "shards_done": 0, "counts": {}, "usage": {}}
-        self._paused = inp.get("paused", False)
-        concurrency, per_run = inp.get("shard_concurrency", 2), inp.get("shards_per_run", 20)
         started = 0
+
+        def more() -> bool:
+            return self._state["next_shard"] < self._state["n_shards"] and started < per_run
+
         pending: list[asyncio.Task] = []  # a list, not a set: iteration order must replay identically
-        while self._state["next_shard"] < self._state["n_shards"] and started < per_run:
-            await workflow.wait_condition(lambda: not self._paused)
-            if len(pending) >= concurrency:
-                _done, pending = await workflow.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-                continue
-            index = self._state["next_shard"]
-            self._state = {**self._state, "next_shard": index + 1}
-            pending.append(asyncio.create_task(self._shard(index, inp)))
-            started += 1
-        if pending:
-            await workflow.wait(pending)
+        while more() or pending:
+            if more() and len(pending) < concurrency:
+                await workflow.wait_condition(lambda: not self._paused)
+                index = self._state["next_shard"]
+                self._state = {**self._state, "next_shard": index + 1}
+                pending.append(asyncio.create_task(self._shard(index, inp)))
+                started += 1
+            else:
+                done, pending = await workflow.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    t.result()
         await workflow.wait_condition(workflow.all_handlers_finished)
         if self._state["next_shard"] < self._state["n_shards"]:
-            workflow.continue_as_new({**inp, "state": self._state, "paused": self._paused})
+            workflow.continue_as_new({**inp, "state": self._state, **self._pause_state()})
         export = None
         if inp.get("export", True):
             export = await workflow.execute_activity(

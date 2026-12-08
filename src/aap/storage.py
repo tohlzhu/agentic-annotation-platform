@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+import re
 import uuid
 
 import fsspec
 from fsspec.implementations.local import LocalFileSystem
 
 _AZURE_SCHEMES = ("az://", "abfs://", "abfss://")
+_ID = re.compile(r"[A-Za-z0-9._~+-]+")
 
 
 def data_root() -> str:
@@ -18,6 +20,13 @@ def data_root() -> str:
 def uri(*parts: str) -> str:
     """Join a path under AAP_DATA_ROOT, e.g. uri('bags', 'x.mcap')."""
     return "/".join([data_root(), *(p.strip("/") for p in parts)])
+
+
+def check_id(value: str, what: str = "id") -> str:
+    """Bag, task, batch and recipe ids become path segments; reject anything that could leave its directory."""
+    if not isinstance(value, str) or not _ID.fullmatch(value) or value in (".", ".."):
+        raise ValueError(f"invalid {what} {value!r}: use letters, digits and . _ ~ + - only")
+    return value
 
 
 def fs_and_path(target: str) -> tuple[fsspec.AbstractFileSystem, str]:
@@ -52,9 +61,20 @@ def write_bytes(target: str, data: bytes) -> None:
         return
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
-    with open(tmp, "wb") as f:
-        f.write(data)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        raise
+
+
+def read_lines(target: str) -> list[str]:
+    """Non-empty lines that are not `#` comments, stripped (manifests: one id per line)."""
+    lines = read_bytes(target).decode().splitlines()
+    return [x.strip() for x in lines if x.strip() and not x.lstrip().startswith("#")]
 
 
 def exists(target: str) -> bool:

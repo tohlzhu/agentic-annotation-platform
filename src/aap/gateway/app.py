@@ -13,10 +13,12 @@ from dataclasses import dataclass, field
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response
+from opentelemetry import propagate
+from opentelemetry.context import Context
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 
 from aap.gateway.config import AliasConfig, GatewayConfig
-from aap.gateway.limits import Budget, BudgetExhausted, TokenBucket, estimate_tokens
+from aap.gateway.limits import Budget, BudgetExhausted, TokenBucket, estimate_split
 from aap.gateway.mock import mock_completion
 from aap.telemetry import tracer
 
@@ -40,13 +42,11 @@ def _error(status: int, kind: str, message: str) -> JSONResponse:
 
 def _retry_delay(resp: httpx.Response | None, attempt: int) -> float:
     if resp is not None:
-        if ms := resp.headers.get("retry-after-ms"):
-            return min(float(ms) / 1000, 60.0)
-        if s := resp.headers.get("retry-after"):
+        for name, scale in (("retry-after-ms", 1000), ("retry-after", 1)):
             try:
-                return min(float(s), 60.0)
+                return min(max(float(resp.headers.get(name, "")) / scale, 0.0), 60.0)
             except ValueError:
-                pass
+                pass  # absent, or an HTTP date
     return min(2**attempt + random.random(), 30.0)
 
 
@@ -76,6 +76,18 @@ class AliasRuntime:
             rpm=TokenBucket(cfg.limits.rpm) if cfg.limits.rpm else None,
             sem=asyncio.Semaphore(cfg.limits.max_concurrency),
         )
+
+    @asynccontextmanager
+    async def slot(self, alias: str):
+        """One upstream attempt inside the alias's concurrency limit; backoff sleeps happen outside it."""
+        async with self.sem:
+            INFLIGHT.labels(alias).inc()
+            start = time.monotonic()
+            try:
+                yield
+            finally:
+                LATENCY.labels(alias).observe(time.monotonic() - start)
+                INFLIGHT.labels(alias).dec()
 
     def cost(self, usage: dict) -> float:
         p = self.cfg.price_per_mtok
@@ -123,14 +135,16 @@ class Gateway:
             if random.random() < float(cfg.mock.get("error_rate", 0)):
                 # Injected rate limit, returned to the caller so client-side (activity) retries are exercised.
                 return 429, {"error": {"type": "rate_limit_exceeded", "message": "injected by mock backend"}}
-            return 200, await mock_completion(body, cfg.model, cfg.mock)
+            async with rt.slot(alias):
+                return 200, await mock_completion(body, cfg.model, cfg.mock)
         url = cfg.base_url.rstrip("/") + "/chat/completions"
         resp: httpx.Response | None = None
         for attempt in range(self.config.max_retries + 1):
             try:
-                resp = await self.http.post(
-                    url, json=body, headers=await self._headers(cfg), timeout=httpx.Timeout(cfg.timeout_s, connect=10.0)
-                )
+                headers = await self._headers(cfg)
+                async with rt.slot(alias):
+                    resp = await self.http.post(url, json=body, headers=headers,
+                                                timeout=httpx.Timeout(cfg.timeout_s, connect=10.0))
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
                 # The request never reached the model, so a retry cannot double-bill.
                 if attempt == self.config.max_retries:
@@ -152,60 +166,61 @@ class Gateway:
             payload = {"error": {"type": "upstream_error", "message": resp.text[:500]}}
         return resp.status_code, payload
 
-    async def chat(self, body: dict, run_id: str | None) -> JSONResponse:
+    async def chat(self, body: dict, run_id: str | None, context: Context | None = None) -> JSONResponse:
         alias = body.get("model")
         rt = self.aliases.get(alias)
         if rt is None:
             return _error(404, "model_not_found", f"unknown model alias {alias!r}; see GET /v1/models")
         if body.get("stream"):
             return _error(400, "invalid_request_error", "streaming is not supported by this gateway")
+        if not isinstance(body.get("messages"), list):
+            return _error(400, "invalid_request_error", "messages must be a list")
+
+        est_in, est_out = estimate_split(body)
+        estimate = est_in + est_out
+        reserved = rt.cost({"prompt_tokens": est_in, "completion_tokens": est_out})
         try:
-            self.budget.check()
+            self.budget.reserve(reserved)
         except BudgetExhausted as exc:
             REQUESTS.labels(alias, "402").inc()
             return _error(402, "budget_exhausted", str(exc))
-
-        estimate = estimate_tokens(body)
-        if rt.rpm:
-            await rt.rpm.acquire(1)
-        if rt.tpm:
-            await rt.tpm.acquire(estimate)
-        upstream_body = {**body, "model": rt.cfg.model}
-        with tracer("aap.gateway").start_as_current_span(f"chat {alias}") as span:
-            span.set_attribute("gen_ai.request.model", rt.cfg.model)
-            span.set_attribute("aap.model_alias", alias)
-            if run_id:
-                span.set_attribute("aap.run_id", run_id)
-            async with rt.sem:
-                INFLIGHT.labels(alias).inc()
-                start = time.monotonic()
-                try:
-                    status, payload = await self._upstream(rt, alias, upstream_body)
-                finally:
-                    LATENCY.labels(alias).observe(time.monotonic() - start)
-                    INFLIGHT.labels(alias).dec()
-            REQUESTS.labels(alias, str(status)).inc()
-            span.set_attribute("http.response.status_code", status)
-            usage = payload.get("usage") if status == 200 else None
-            headers = {}
-            if usage:
-                cost = rt.cost(usage)
-                self.budget.add(cost)
-                SPENT.set(self.budget.spent)
-                cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
-                TOKENS.labels(alias, "input").inc(usage.get("prompt_tokens", 0) - cached)
-                TOKENS.labels(alias, "cached_input").inc(cached)
-                TOKENS.labels(alias, "output").inc(usage.get("completion_tokens", 0))
-                COST.labels(alias).inc(cost)
-                if rt.tpm:
-                    rt.tpm.correct(usage.get("total_tokens", 0) - estimate)
-                span.set_attribute("gen_ai.usage.input_tokens", usage.get("prompt_tokens", 0))
-                span.set_attribute("gen_ai.usage.output_tokens", usage.get("completion_tokens", 0))
-                span.set_attribute("aap.cost_usd", cost)
-                headers["x-aap-cost-usd"] = f"{cost:.8f}"
-                payload["model"] = alias
-            elif rt.tpm:
-                rt.tpm.correct(-estimate)
+        cost = 0.0
+        try:
+            if rt.rpm:
+                await rt.rpm.acquire(1)
+            if rt.tpm:
+                await rt.tpm.acquire(estimate)
+            upstream_body = {**body, "model": rt.cfg.model}
+            with tracer("aap.gateway").start_as_current_span(f"chat {alias}", context=context) as span:
+                span.set_attribute("gen_ai.request.model", rt.cfg.model)
+                span.set_attribute("aap.model_alias", alias)
+                if run_id:
+                    span.set_attribute("aap.run_id", run_id)
+                status, payload = await self._upstream(rt, alias, upstream_body)
+                REQUESTS.labels(alias, str(status)).inc()
+                span.set_attribute("http.response.status_code", status)
+                usage = payload.get("usage") if status == 200 else None
+                headers = {}
+                if usage:
+                    cost = rt.cost(usage)
+                    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+                    TOKENS.labels(alias, "input").inc(usage.get("prompt_tokens", 0) - cached)
+                    TOKENS.labels(alias, "cached_input").inc(cached)
+                    TOKENS.labels(alias, "output").inc(usage.get("completion_tokens", 0))
+                    COST.labels(alias).inc(cost)
+                    if rt.tpm:
+                        rt.tpm.correct(usage.get("total_tokens", 0) - estimate)
+                    span.set_attribute("gen_ai.usage.input_tokens", usage.get("prompt_tokens", 0))
+                    span.set_attribute("gen_ai.usage.output_tokens", usage.get("completion_tokens", 0))
+                    span.set_attribute("aap.cost_usd", cost)
+                    headers["x-aap-cost-usd"] = f"{cost:.8f}"
+                    payload["model"] = alias
+                elif rt.tpm and status != 429:
+                    # Not billed; but after an upstream 429 the tokens stay spent, which slows the next callers.
+                    rt.tpm.correct(-estimate)
+        finally:
+            self.budget.settle(reserved, cost)
+            SPENT.set(self.budget.spent)
         return JSONResponse(payload, status_code=status, headers=headers)
 
     async def close(self) -> None:
@@ -217,7 +232,7 @@ class Gateway:
 
 def create_app(config: GatewayConfig, transport: httpx.AsyncBaseTransport | None = None, credential=None) -> FastAPI:
     gw = Gateway(config, transport=transport, credential=credential)
-    api_keys = [k for k in os.environ.get("GATEWAY_API_KEYS", "").split(",") if k]
+    api_keys = [k.strip().encode() for k in os.environ.get("GATEWAY_API_KEYS", "").split(",") if k.strip()]
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -230,8 +245,11 @@ def create_app(config: GatewayConfig, transport: httpx.AsyncBaseTransport | None
     def authorized(request: Request) -> bool:
         if not api_keys:
             return True
-        supplied = request.headers.get("authorization", "").removeprefix("Bearer ").strip()
-        return any(hmac.compare_digest(supplied, k) for k in api_keys)
+        scheme, _, supplied = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer":
+            return False
+        supplied_b = supplied.strip().encode()
+        return any(hmac.compare_digest(supplied_b, k) for k in api_keys)
 
     @app.get("/healthz")
     async def healthz() -> dict:
@@ -251,7 +269,8 @@ def create_app(config: GatewayConfig, transport: httpx.AsyncBaseTransport | None
     async def budget(request: Request):
         if not authorized(request):
             return _error(401, "unauthorized", "invalid gateway api key")
-        return {"spent_usd": round(gw.budget.spent, 6), "limit_usd": gw.budget.limit, "remaining_usd": gw.budget.remaining}
+        return {"spent_usd": round(gw.budget.spent, 6), "reserved_usd": round(gw.budget.reserved, 6),
+                "limit_usd": gw.budget.limit, "remaining_usd": gw.budget.remaining}
 
     @app.post("/v1/chat/completions")
     async def chat(request: Request):
@@ -261,6 +280,9 @@ def create_app(config: GatewayConfig, transport: httpx.AsyncBaseTransport | None
             body = await request.json()
         except ValueError:
             return _error(400, "invalid_request_error", "request body must be JSON")
-        return await gw.chat(body, request.headers.get("x-aap-run-id"))
+        if not isinstance(body, dict):
+            return _error(400, "invalid_request_error", "request body must be a JSON object")
+        # The caller's traceparent: this request's span joins the agent run's trace.
+        return await gw.chat(body, request.headers.get("x-aap-run-id"), propagate.extract(request.headers))
 
     return app

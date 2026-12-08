@@ -1,0 +1,58 @@
+# Model gateway inside the cluster (deploy/README.md §5.1, option 1), calling Foundry with Workload Identity.
+# Not exercised in the PoC, which used the tunnel fallback; use one or the other (both define Service
+# model-gateway). The identity needs Cognitive Services OpenAI User on the Foundry resource and a federated
+# credential for system:serviceaccount:aap:aap-gateway (another tenant: docs/design.md §4.6).
+#   kubectl create configmap gateway -n aap --from-file=gateway.yaml=deploy/gateway/gateway.yaml
+#   kubectl create configmap model-gateway-env -n aap --from-literal=FOUNDRY_ENDPOINT=https://<resource>.openai.azure.com \
+#     --from-literal=FOUNDRY_DEPLOYMENT=<deployment> --from-literal=MODEL_BUDGET_USD=<hard-cap>
+#   envsubst '$AAP_IMAGE $AZURE_GATEWAY_CLIENT_ID' < deploy/k8s/gateway.yaml | kubectl apply -n aap -f -
+# One replica: rate limits and the budget are per process. The spend counter is kept on an emptyDir, so it
+# survives container restarts but not rescheduling.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aap-gateway
+  annotations: {azure.workload.identity/client-id: "${AZURE_GATEWAY_CLIENT_ID}"}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aap-gateway
+  labels: &labels {app.kubernetes.io/name: aap-gateway, app.kubernetes.io/part-of: aap}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: {<<: *labels, azure.workload.identity/use: "true"}
+    spec:
+      serviceAccountName: aap-gateway
+      nodeSelector: {pool: platform}
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: gateway
+          image: ${AAP_IMAGE}
+          args: [gateway, --config, /etc/aap/gateway.yaml, --host, 0.0.0.0, --port, "8000"]
+          ports: [{containerPort: 8000, name: http}]
+          envFrom: [{configMapRef: {name: model-gateway-env}}]
+          env:
+            - {name: GATEWAY_AZURE_CREDENTIAL, value: default}
+            - {name: GATEWAY_STATE_FILE, value: /var/lib/aap/gateway-spend.json}
+            - name: GATEWAY_API_KEYS   # when set, clients must send it (workers: MODEL_GATEWAY_API_KEY, same Secret)
+              valueFrom: {secretKeyRef: {name: model-gateway-key, key: api-key, optional: true}}
+          volumeMounts: [{name: config, mountPath: /etc/aap}, {name: state, mountPath: /var/lib/aap},
+                         {name: tmp, mountPath: /tmp}]
+          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
+          resources: {requests: {cpu: "1", memory: 1Gi}, limits: {memory: 2Gi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumes: [{name: config, configMap: {name: gateway}}, {name: state, emptyDir: {}},
+                {name: tmp, emptyDir: {sizeLimit: 1Gi}}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: model-gateway
+spec:
+  selector: {app.kubernetes.io/name: aap-gateway}
+  ports: [{port: 8000, targetPort: http, name: http}]

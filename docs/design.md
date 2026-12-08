@@ -1,6 +1,6 @@
 # Agentic Data Processing & Annotation Platform：架构设计
 
-> 状态：v0.2。v0.1 已评审通过；v0.2 补充 PoC 实施中的设计差异（§7.7），实验结果见 [poc-report.md](poc-report.md)
+> 状态：v0.3。v0.1 已评审通过；v0.2 补充 PoC 实施中的设计差异（§7.7），实验结果见 [poc-report.md](poc-report.md)；v0.3（2026-12-06）按代码审查修订（§7.8）
 > 日期：2026-12-04
 > 适用场景：自动驾驶多模态数据（rosbag / MCAP）的大规模、智能体驱动的数据处理与自动标注
 > 版本号、价格和产品状态均为撰写当日核对的公开信息，可能变化；落地时以锁文件和实测为准。
@@ -38,11 +38,11 @@
 | 可靠业务执行 | **Temporal** | Batch → Shard → Bag 三级工作流；重试、超时、暂停／恢复、人工复核等待、去重 |
 | Agent 逻辑 | **LangGraph** + Temporal 官方集成 `temporalio-langgraph` | 单个 bag 内的多轮推理状态机；模型节点和工具节点作为 Temporal activity 执行，崩溃后从事件历史恢复，已完成的步骤不重做 |
 | 工具 | **MCP**（Model Context Protocol）服务 | 统一的 bag 证据访问接口；按时间窗随机读取 MCAP，不下载整包 |
-| 数据处理 | **Ray Data on KubeRay** | bag 解码、统一转换为 MCAP、建索引、预抽关键帧 |
+| 数据处理 | **Ray Data on KubeRay** | bag 解码、统一转换为 MCAP、建索引（帧／LiDAR 时间戳、车辆信号） |
 | 模型接入 | **OpenAI 兼容模型网关**（本项目自带的薄网关，可整体替换为 LiteLLM 等） | 别名路由、Entra 认证、限流、Retry-After、计量、预算闸门 |
 | 状态存储 | **PostgreSQL**（CloudNativePG） | Temporal 持久化与可见性、运行台账、结果索引、Iceberg catalog |
 | 结果交付 | 对象存储 + **Apache Iceberg** | 按 `(bag_id, recipe_version)` 幂等提交；批量导出 Iceberg 表 |
-| 可观测性 | **Langfuse** + OpenTelemetry | 每个 bag 一条 trace；token、工具、证据可回看 |
+| 可观测性 | **Langfuse** + OpenTelemetry | 每个 bag 一条 trace；token、工具、证据可回看（PoC 实现了 OpenTelemetry 导出，未部署 Langfuse，见 §5.7） |
 
 调度器只换不加：
 
@@ -234,9 +234,9 @@
 - 原始数据格式多样（ROS1 bag、ROS2 SQLite3、各数据集私有格式）。预处理统一转换为 MCAP（带 chunk 索引，可按时间窗读取），并产出以下文件：
   - manifest
   - topic 索引
-  - 关键帧索引
+  - 帧／LiDAR 时间戳索引
   - 信号摘要
-- Ray Data 负责大规模并行转换。这是确定性 CPU／IO 工作，不经过 Temporal 的逐 bag 工作流；只在批次级由 Temporal 触发并等待 RayJob 完成。
+- Ray Data 负责大规模并行转换。这是确定性 CPU／IO 工作，不经过 Temporal 的逐 bag 工作流。PoC 中数据准备作为独立的 RayJob 批次先行运行，产出 manifest 后再提交标注批次（§5.1）。
 - Spark 继续负责客户已有的结构化 ETL 和结果分析，与 Ray 互不替代。
 
 **ADR-6 PostgreSQL 一库多用，PoC 用 CloudNativePG。**
@@ -301,8 +301,8 @@ flowchart LR
 
   subgraph DATA["Data Plane"]
     RAW[("对象存储<br/>原始 bag")]
-    RAY["Ray Data on KubeRay<br/>解码 / MCAP / 索引 / 关键帧"]
-    IDX[("MCAP + 索引 + 关键帧")]
+    RAY["Ray Data on KubeRay<br/>解码 / MCAP / 索引"]
+    IDX[("MCAP + 索引")]
     RES[("结果对象 + 运行台账")]
     LAKE[("Iceberg 表")]
   end
@@ -365,7 +365,7 @@ sequenceDiagram
   EV->>G: 抽样 LLM judge
   EV-->>BW: ACCEPT / RETRY / REVIEW
   alt REVIEW
-    BW-->>BW: 等待 signal review_decision（带超时）
+    BW-->>BW: 等待 signal review_decision（带超时；默认不等待）<br/>超时记为 needs_review，事后复核
   end
   BW->>DB: commit_result（activity，主键 upsert，幂等）
   BW-->>SW: 完成
@@ -375,7 +375,7 @@ sequenceDiagram
 
 | 工作流 | 输入 | 职责 | 规模控制 |
 |---|---|---|---|
-| `BatchWorkflow` | batch_id、manifest URI、recipe 引用 | 切分 shard；按窗口启动 ShardWorkflow；暂停／恢复／预算 signal；进度 query；收尾导出 | 每处理 K 个 shard 后 continue-as-new |
+| `BatchWorkflow` | batch_id、manifest URI、recipe 引用 | 切分 shard；按窗口启动 ShardWorkflow；暂停／恢复 signal（预算耗尽时自动暂停）；进度 query；收尾导出 | 每处理 K 个 shard 后 continue-as-new |
 | `ShardWorkflow` | shard manifest URI（约 500 个 bag） | 以滑动窗口 W 启动 BagWorkflow | 单个 shard 的历史约数千事件，远低于 51,200 的上限 |
 | `BagWorkflow` | bag_id、recipe 引用 | 运行 LangGraph 图（模型／工具节点为 activity）→ `evaluate` → （可选）等待复核 → `commit_result` | 每个 bag 约 100 个事件（6 轮） |
 
@@ -389,6 +389,7 @@ sequenceDiagram
 
 | 队列 | 用途 | 并发约束 |
 |---|---|---|
+| `control` | 运行 Batch、Shard 工作流（只编排，不执行 activity） | — |
 | `agent` | 运行 agent 循环 | 由模型 TPM 约束 |
 | `eval` | 运行评估器 | — |
 | `io` | 提交与导出 | — |
@@ -399,9 +400,9 @@ sequenceDiagram
 
 | 操作 | 实现方式 |
 |---|---|
-| 暂停、恢复、调整预算 | 向 `BatchWorkflow` 发 signal |
+| 暂停、恢复 | 向 `BatchWorkflow` 发 signal（`aap pause`／`aap resume`）；网关预算耗尽时批次自动暂停，在网关侧调整预算后恢复 |
 | 查看进度 | `query`，或在 Temporal 可见性中按搜索属性查询 |
-| 处理人工复核 | 向 `BagWorkflow` 发 signal |
+| 处理人工复核 | `aap review`：等待中的 `BagWorkflow` 收到 signal；已提交为 needs_review 的结果直接更新台账，之后用 `aap export` 重新导出批次 |
 
 ### 4.4 三类状态与存储
 
@@ -418,7 +419,8 @@ sequenceDiagram
 raw/{dataset}/...                       原始数据（只读）
 bags/{bag_id}.mcap                      统一格式
 index/{bag_id}/manifest.json            时长、topic、相机、坐标系
-index/{bag_id}/keyframes.parquet        关键帧时间戳与缩略图 URI
+index/{bag_id}/frames.parquet           各相机帧时间戳与尺寸
+index/{bag_id}/lidar.parquet            LiDAR 帧时间戳
 index/{bag_id}/signals.parquet          车辆信号（降采样）
 derived/{bag_id}/...                    工具生成的帧、BEV 图（可再生成）
 results/{recipe_version}/{bag_id}.json  幂等结果对象
@@ -537,9 +539,9 @@ flowchart LR
 1. **输入：** 数据集原始文件（相机图像、LiDAR、CAN／IMU、定位），按片段（clip）组织。
 2. **转换：** Ray Data 按片段并行：
    - 写入一个 MCAP 文件；
-   - 生成 `manifest.json`、`keyframes.parquet` 和 `signals.parquet`；
-   - 预生成缩略关键帧（长边 ≤ 800 px，实测单图约 233 image tokens，见 §6）。
-3. **调度：** 由 `BatchWorkflow` 提交 RayJob，并轮询直至完成；也可以作为独立的数据准备批次运行。
+   - 生成 `manifest.json`、`frames.parquet`（各相机帧时间戳与尺寸）、`lidar.parquet`（LiDAR 帧时间戳）和 `signals.parquet`；
+   - 不预生成缩略图：工具按索引定位帧，首次请求时渲染（长边 ≤ 800 px，实测单图约 233 image tokens，见 §6）并缓存到 `derived/`。
+3. **调度：** 作为独立的数据准备批次运行（KubeRay RayJob，[deploy/k8s/rayjob-prep.yaml](../deploy/k8s/rayjob-prep.yaml)），完成后再提交标注批次。由 `BatchWorkflow` 提交并等待 RayJob 未实现。
 4. **规模化要点：**
    - 每个 bag 只读一次；
    - 输出按 bag 分区；
@@ -551,17 +553,18 @@ flowchart LR
 | 工具 | 输入 | 输出 | 说明 |
 |---|---|---|---|
 | `get_bag_overview` | bag_id | 时长、相机列表、信号摘要（速度／加速度极值、急刹候选时刻） | 首轮上下文 |
-| `get_frames` | bag_id、camera、timestamps 或时间窗、max_frames、max_side | 帧 URI 列表、实际时间戳 | 按时间窗从 MCAP 随机读取 |
+| `get_frames` | bag_id、camera、时间窗、max_frames、max_side | 帧 URI 列表、实际时间戳 | 按时间窗从 MCAP 随机读取（按 timestamps 列表取帧未实现） |
 | `get_lidar_bev` | bag_id、timestamp、range_m | BEV 图 URI、点数统计 | 把点云渲染成俯视图，供 VLM 阅读 |
 | `get_vehicle_signals` | bag_id、signals、start、end | 降采样序列 + 统计 | 速度、加速度、横摆角速度、转向、制动 |
 | `get_ego_trajectory` | bag_id、start、end | 轨迹点 + 行驶距离／转角 | 判断转弯、变道、停车 |
 
 **设计要点：**
 
-- 工具是只读的，按 bag 鉴权。
+- 工具对 bag 只读，只写可再生成的 `derived/` 缓存；按 bag 鉴权未实现，PoC 只用 NetworkPolicy 限制调用方（§5.8）。
+- manifest 和工具 schema 在进程内缓存，重建索引或修改工具后需重启 tools 与 agent worker。
 - 可用传感器以 manifest 为准（例如 comma2k19 片段没有 LiDAR）。请求不存在的模态时，工具返回明确的不可用错误，不返回空结果。
 - 返回值中的图像只给 URI，由 agent runtime 决定是否内联给模型，以及内联多少张。
-- 每次调用都在 trace 中记录证据 URI，评估器据此核对引用。
+- 每次调用都记入台账的 `tool_log`（工具、成败、耗时、阶段），并生成一个 trace span；评估器只认可实际附给模型的证据。
 
 ### 5.3 标注 Agent（LangGraph）
 
@@ -569,14 +572,19 @@ flowchart LR
 
 ```yaml
 name: scene-event-tagging
-version: 0.1.0
+version: 0.1.1
 model_alias: annotator-vlm
 judge_alias: judge-llm
 tools: [get_bag_overview, get_frames, get_lidar_bev, get_vehicle_signals, get_ego_trajectory]
 budget: {max_steps: 6, max_images: 24, max_input_tokens: 80000}
 output_schema: schema.json
 acceptance: {min_confidence: 0.6, judge_sample_rate: 0.2}
+rules:   # L2 规则，按时间段声明的 type 选取
+  pad_s: 1.0
+  events: {start: {signal: speed_mps, min_le: 0.5, delta_ge: 1.0}, ...}
 ```
+
+输出 schema 由 recipe 自定，平台只依赖以下约定（[src/aap/recipes.py](../src/aap/recipes.py)）：带 `evidence` 列表的对象是一条声明，引用格式为 `{source: frame|bev|signal, t_s, camera, end_s}`；带数值 `confidence` 的声明参与 `min_confidence` 判定；带 `start_s`／`end_s` 的对象须落在 bag 时长内，其 `type` 决定适用的 L2 规则。
 
 **状态图：**
 
@@ -658,7 +666,7 @@ flowchart LR
 ```yaml
 aliases:
   annotator-vlm:
-    backend: azure_foundry            # 或 openai_compatible
+    backend: azure_foundry            # 或 openai_compatible：同一代码路径，标签只说明上游，认证方式由 auth 决定
     base_url: ${FOUNDRY_ENDPOINT}/openai/v1/
     model: ${FOUNDRY_DEPLOYMENT}
     auth: entra                       # DefaultAzureCredential, scope https://cognitiveservices.azure.com/.default
@@ -673,8 +681,9 @@ budget_usd: ${MODEL_BUDGET_USD}
 - **429／5xx 处理：**
   - 优先遵守 `Retry-After`（以及 `retry-after-ms`）；
   - 否则用带抖动的指数退避，最多额外重试 3 次；
-  - 超时请求最多重发一次，并计入成本。
-- **预算闸门：** 累计成本（按 usage × 单价）达到上限后返回不可重试错误。worker 将其转为非重试失败，批次暂停等待人工处理，避免"静默烧钱"。
+  - 连接失败（请求未送达）同样重试；上游超时返回 504，网关不重发，因为上游可能已接受并计费。call_model activity 按 RetryPolicy 重试时，这次费用不在 `usage` 中，台账无法计入。
+- **超时：** 网关上游超时 180 s；平台客户端超时 225 s，留出在网关排队的时间；call_model activity 超时 4 分钟。
+- **预算闸门：** 每个请求先按估算的最大成本（估算 prompt token + `max_tokens`）预占预算，收到 `usage` 后按实际成本结算；已花费加在途预占将超过上限时返回 402。worker 将其转为 `BudgetExhausted`：该任务不计入 shard 的失败数、放回队列，所在 shard 和批次自动暂停，避免"静默烧钱"。台账中该任务暂记为 `failed`（错误类型 `BudgetExhausted`），恢复后从头重跑并覆盖这条记录；中断前已完成的模型调用会重做，这部分花费计入网关、不计入台账（E4 中约占 4%）。在网关侧调高 `MODEL_BUDGET_USD` 并重启网关（已花费额由 `GATEWAY_STATE_FILE` 保留）后，用 `aap resume` 恢复批次。
 - **可观测：**
   - 每次请求一个 OTel span，带 `gen_ai.*` 属性；
   - Prometheus 指标：tokens、延迟、429 次数、预算余额。
@@ -697,14 +706,14 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
 | 层 | 检查 | 失败处理 |
 |---|---|---|
 | L0 结构 | JSON schema；字段枚举；时间在 bag 范围内 | 带错误信息的修复轮（agent 内，最多 1 次） |
-| L1 证据 | 每条结论至少一个证据；引用的帧／BEV 必须在本次轨迹中被工具真实取回 | REVIEW |
-| L2 规则 | 与信号的一致性，例如：`hard_brake` 要求最小纵向加速度低于阈值；`stationary` 要求速度接近 0 | RETRY（附反馈）一次，仍不一致则 REVIEW |
-| L3 LLM judge | 抽样：把结论和证据图交给 `judge-llm` 判断"是否被证据支持" | 不支持则 REVIEW |
+| L1 证据 | 每条结论至少一个证据；引用的帧／BEV 必须在本次轨迹中被工具真实取回并附给模型（帧引用须带 camera，时间戳精确匹配） | REVIEW |
+| L2 规则 | 与信号的一致性，例如：`hard_brake` 要求最小纵向加速度低于阈值；`stationary` 要求速度接近 0 | RETRY（附反馈）一次，仍不一致则 REVIEW；规则所需信号在 bag 中缺失时直接 REVIEW |
+| L3 LLM judge | 抽样：把结论和证据图（帧与 BEV）交给 `judge-llm` 判断"是否被证据支持" | 不支持则 REVIEW；没有可交给 judge 的证据图时不调用，直接 REVIEW |
 
 **人工复核：**
 
-- 转为 REVIEW 时，`BagWorkflow` 等待 `review_decision` signal，超时（PoC 中设为分钟级）后以 `needs_review` 状态提交，不阻塞批次。
-- PoC 提供 CLI 发送 signal；之后可对接 Label Studio、CVAT 或 FiftyOne。
+- PoC 采用事后复核：转为 REVIEW 的任务默认直接以 `needs_review` 状态提交，不占用 bag 窗口、不阻塞批次。`aap submit --review-wait-s` 可让 `BagWorkflow` 先等待 `review_decision` signal，超时后同样以 `needs_review` 提交；等待期间该任务占用一个窗口名额。
+- `aap review` 对等待中的任务发 signal；对已提交的任务直接更新台账中的复核结论，之后用 `aap export` 重导出批次，Iceberg 表随之更新。之后可对接 Label Studio、CVAT 或 FiftyOne。
 
 ### 5.6 结果交付
 
@@ -727,9 +736,11 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
   - 输入／输出／缓存 token、成本；
   - 评估结论、复核路径；
   - recipe_version、trace_id。
-- **Langfuse trace：**
-  - 功能实验全量采集；规模实验抽样采集。
-  - 图像以 URI 引用，不内联 base64。
+- **Trace（OpenTelemetry）：**
+  - 每次 `BagWorkflow` 运行一条 trace。trace id 由 workflow id 和 run id 确定性导出，各 activity（图节点、评估、提交）共享同一 trace，无需经事件历史传递上下文；台账记录 `trace_id`。
+  - span 覆盖 activity、工具调用（在 worker 侧记录）和网关请求（经 `traceparent` 头延续，带 `gen_ai.*` 属性）。
+  - 设置 `OTEL_EXPORTER_OTLP_ENDPOINT` 后导出，可接 Langfuse 或任意 OTLP 后端；PoC 未部署 Langfuse。
+  - 功能实验全量采集；规模实验抽样采集。图像以 URI 引用，不内联 base64。
 - **关键看板指标：**
   - 合格 bag／小时；
   - $／合格 bag；
@@ -745,10 +756,13 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
   - 平台内无长期密钥。对象存储和 Foundry 都使用 Workload Identity 取得 Entra token。
   - 存储账户禁用共享密钥。
   - 网关的 Foundry 身份只有推理角色。
+  - 每个组件使用独立的 ServiceAccount：agent／eval worker 只读存储，tools、io worker 和数据准备可写；只有 io worker 持有 PostgreSQL 凭据，Temporal 使用独立的数据库角色（[deploy/README.md](../deploy/README.md) §2、§4）。第二轮 PoC 已在集群上核对（[poc-report.md](poc-report.md) §10）。
+  - 不用 Workload Identity 的 Pod 仍可经 IMDS 取得节点 kubelet 身份的 token，所以 kubelet 身份不授予数据面权限；生产可评估 AKS 的 IMDS 访问限制（预览，deploy/README.md §2）。
 - **网络：**
   - API Server 设授权 IP 白名单；
   - 管理 UI 仅允许 port-forward；
-  - NetworkPolicy 限定只有 agent／eval 命名空间可访问网关。
+  - NetworkPolicy 按 Pod 限定访问：网关只接受 agent／eval worker，bag-tools 只接受 agent worker，PostgreSQL 只接受 io worker、Temporal 和 CNPG（[deploy/k8s/networkpolicy.yaml](../deploy/k8s/networkpolicy.yaml)，第二轮 PoC 已在集群上核对）；
+  - 容器以非 root 运行；除 RayJob（Ray 需写 `/tmp` 会话文件）外，根文件系统只读。
 - **代码执行：** 工具只读，模型不执行任意代码。后续引入代码工具时，必须放进 gVisor／Kata 沙箱，只读挂载对应 bag 切片。
 - **数据：** PoC 只用公开数据集，遵守其许可证（见 §7.1）；生产数据需先做驻留评估和脱敏（人脸、车牌）。
 - **供应链：** 依赖锁版本，镜像按摘要引用；LiteLLM 等高风险依赖校验哈希，镜像用 cosign 验签。
@@ -769,7 +783,7 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
 
 - `detail` 参数对 token 数无影响。
 - 单请求可携带多图，实测 12 张可用。
-- 模型能正确识别图像内容。注意：模型目录写的输入模态是"仅文本"，与实测不符，以实测为准，并由网关在启动时探测。
+- 模型能正确识别图像内容。注意：模型目录写的输入模态是"仅文本"，与实测不符，以实测为准。网关启动时的能力探测尚未实现（§8）。
 
 **单 bag 估算（PoC 将以实测替换）：**
 
@@ -913,7 +927,7 @@ PoC 按本设计实施，下表列出与 v0.1 文字不一致或 v0.1 未写明�
 |---|---|---|---|
 | 网关接入 Foundry | 集群内网关 + 跨租户 Workload Identity | 网关跑在开发机上，使用已有 CLI 登录；经 chisel 反向隧道接入集群，Service 名不变 | 用户选择回退方案（§7.6）。worker 侧无差别；生产应走集群内网关或客户网关（[deploy/README.md](../deploy/README.md) §5.1） |
 | 存储网络 | 公网端点 + Workload Identity | private endpoint（blob、dfs）+ 私有 DNS 区域 | 实验订阅的 Azure Policy 强制关闭存储公网访问；生产同样推荐私网 |
-| 可观测性 | Langfuse + OpenTelemetry | **未部署 Langfuse**；用 PostgreSQL 台账（每任务 usage、工具序列、评估结论）、网关 Prometheus 指标和 Temporal UI | 控制 PoC 成本与范围；trace 回看能力未验证 |
+| 可观测性 | Langfuse + OpenTelemetry | **未部署 Langfuse**；用 PostgreSQL 台账（每任务 usage、工具序列、评估结论）、网关 Prometheus 指标和 Temporal UI | 控制 PoC 成本与范围。OpenTelemetry 导出在 v0.3 补齐（§7.8），第二轮实验在 Jaeger 中验证了 trace 回看：一条 trace 串起 activity、工具调用和网关请求（[poc-report.md](poc-report.md) §10） |
 | 结果台账 | `results`、`runs` 两张表 | 单表 `aap_results`，主键 `(task_id, recipe_version)`，记录 JSON 中含 usage 与评估；`writes` 计数只在内容变化时加 1 | 一张表即可同时证明"不丢"（行数）与"不重"（`writes`） |
 | bag 工作流 ID | `bag/{recipe_version}/{bag_id}` | `bag/{recipe_version}/{task_id}`；`task_id` 为 bag id，或 `bag_id~k`（同一 bag 的独立重复任务，用于 E3、E4 放大负载）；复用策略 `ALLOW_DUPLICATE_FAILED_ONLY` | 已完成的任务不会重跑，失败的任务可重新提交。去重依赖 Temporal 保留期（PoC 为 3 天），见 §8 |
 | 修复轮 | 预算内 | schema 修复轮不计入 `max_steps`；评估器 RETRY 时额外增加 `retry_extra_steps` 步 | 强制提交后仍能修复一次格式错误 |
@@ -923,13 +937,26 @@ PoC 按本设计实施，下表列出与 v0.1 文字不一致或 v0.1 未写明�
 | 故障注入 | — | mock 网关支持 `error_rate`，按比例返回 429 | E3 中用于验证 activity 重试 |
 | LiteLLM | `enable_azure_ad_token_refresh` | 另需 master key（没有 master key 拒绝启动）；`AZURE_CREDENTIAL` 选择凭据类型；`api_version: v1` 可用 | 见 [deploy/gateway/litellm.yaml](../deploy/gateway/litellm.yaml) |
 
+### 7.8 代码审查后的修订（v0.3）
+
+PoC 实验之后，按代码审查修订了实现和本文相应章节。2026-12-07 用修订后的代码在云上做了第二轮实验，结果见 [poc-report.md](poc-report.md) §10；该报告 §0–§9 的数据来自修订前的代码。
+
+- 人工复核改为事后复核（§5.5）；批次的导出与报告只读批次自身分片清单中的任务。
+- 网关预算按估算的最大成本预占、按实际 `usage` 结算；预算耗尽时批次自动暂停，任务放回队列（§5.4）。
+- 索引版本 2：`frames.parquet`、`lidar.parquet` 取代 `keyframes.parquet` 和预生成缩略图（§5.1）。版本 1 的索引仍可读，工具回退为扫描 MCAP；用 `aap prep --force` 重建。
+- 数据准备只作为独立 RayJob 运行，删除了未使用的 `kubernetes` 依赖（§5.1）。
+- Batch、Shard 工作流移到独立的 `control` 队列（§4.3）。
+- OpenTelemetry trace 贯通 activity、工具调用和网关（§5.7）。
+- recipe 的输出 schema 只需遵守少量约定，L2 规则新增 `delta_ge`；scene-event-tagging 升至 0.1.1（§5.3）。
+- K8s：按组件拆分身份与 ServiceAccount、Temporal 独立数据库角色、NetworkPolicy、非 root 与只读根文件系统（§5.8）。第二轮 PoC 在集群上核对了身份、数据库权限、securityContext 与网络策略。
+
 ---
 
 ## 8. 风险与未决事项
 
 | 风险／未决 | 影响 | 应对 |
 |---|---|---|
-| 模型能力文档与实测不一致（图像输入） | 后续模型版本可能改变行为 | 网关启动时做能力探测；recipe 声明所需能力 |
+| 模型能力文档与实测不一致（图像输入） | 后续模型版本可能改变行为 | 网关启动时做能力探测；recipe 声明所需能力（均未实现） |
 | 自报置信度不可靠 | 自动接受率失真 | 独立评估器 + golden set 校准（生产阶段） |
 | Temporal 单 workflow 历史上限 | 批次过大时失败 | 三级分层 + continue-as-new；E5 实测 |
 | PostgreSQL 一库多用 | 大规模下相互争抢 | 生产拆分 Temporal 专用集群；numHistoryShards 预先规划 |

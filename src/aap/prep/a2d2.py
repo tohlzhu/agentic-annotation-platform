@@ -34,13 +34,14 @@ def _frames(drive_dir: str, cam_dir: str) -> list[tuple[int, str, str]]:
         png = os.path.join(os.path.dirname(meta_path), meta["image_png"])
         npz = os.path.join(drive_dir, "lidar", cam_dir, meta["pcld_npz"])
         out.append((meta["cam_tstamp"] * US, png, npz))
-    return out
+    return sorted(out)   # write_ordered needs each stream in time order; file names need not be
 
 
 def _camera_stream(camera: str, frames, quality: int):
     for t, png, _ in frames:
         def write(w: BagWriter, png=png, t=t):
-            w.image(camera, t, to_jpeg(Image.open(png), quality))
+            with Image.open(png) as im:
+                w.image(camera, t, to_jpeg(im, quality))
         yield t, write
 
 
@@ -57,15 +58,16 @@ def _lidar_stream(frames, rotation: np.ndarray, origin: np.ndarray):
             continue
 
         def write(w: BagWriter, npz=npz, t=t):
-            z = np.load(npz)
-            ok = z["pcloud_attr.valid"]
-            xyz = z["pcloud_points"][ok] @ rotation + origin
-            w.pointcloud(t, xyz.astype(np.float32), z["pcloud_attr.reflectance"][ok].astype(np.float32))
+            with np.load(npz) as z:
+                ok = z["pcloud_attr.valid"]
+                xyz = z["pcloud_points"][ok] @ rotation + origin
+                w.pointcloud(t, xyz.astype(np.float32), z["pcloud_attr.reflectance"][ok].astype(np.float32))
         yield t, write
 
 
 def _signal(bus: dict, name: str) -> tuple[np.ndarray, np.ndarray]:
     v = np.asarray(bus[name]["values"], dtype=float)
+    v = v[np.argsort(v[:, 0], kind="stable")]
     return v[:, 0] * US, v[:, 1]
 
 
@@ -95,10 +97,14 @@ def _state_stream(bus: dict, t0: int, t1: int):
 
 def _gnss_stream(bus: dict, t0: int, t1: int):
     t, lat = _signal(bus, "latitude_degree")
-    _, lon = _signal(bus, "longitude_degree")
-    _, lat_dir = _signal(bus, "latitude_direction")
-    _, lon_dir = _signal(bus, "longitude_direction")
-    lat, lon = lat * (1 - 2 * lat_dir), lon * (1 - 2 * lon_dir)
+
+    def at(name: str) -> np.ndarray:
+        # Each signal is its own bus channel with its own stamps: resample onto the latitude stamps.
+        ts, v = _signal(bus, name)
+        return np.interp(t, ts, v)
+
+    lat = lat * (1 - 2 * np.round(at("latitude_direction")))
+    lon = at("longitude_degree") * (1 - 2 * np.round(at("longitude_direction")))
     for k in np.nonzero((t >= t0) & (t <= t1))[0]:
         yield int(t[k]), partial(lambda w, t, a, b: w.gnss(t, a, b), t=int(t[k]), a=float(lat[k]), b=float(lon[k]))
 

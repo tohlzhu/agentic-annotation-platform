@@ -14,6 +14,8 @@ from contextlib import asynccontextmanager
 
 from mcp import Client
 
+from aap import telemetry
+
 _local_server = None
 _specs: list[dict] | None = None
 
@@ -38,19 +40,24 @@ async def session() -> AsyncIterator[Client]:
 
 async def call(c: Client, name: str, args: dict) -> tuple[bool, dict | str]:
     """(True, result dict) or (False, error message the model can read)."""
-    res = await c.call_tool(name, args)
+    with telemetry.tracer("aap.tools").start_as_current_span(f"tool {name}") as span:
+        res = await c.call_tool(name, args)
+        span.set_attribute("aap.tool.error", bool(res.is_error))
     text = "".join(p.text for p in res.content if getattr(p, "type", None) == "text")
     if res.is_error:
         return False, text
     return True, res.structured_content if res.structured_content is not None else json.loads(text)
 
 
-async def specs(c: Client, names: list[str]) -> list[dict]:
-    """OpenAI function specs for the named tools. bag_id is bound by the runtime, so it's hidden."""
+async def specs(names: list[str]) -> list[dict]:
+    """OpenAI function specs for the named tools. bag_id is bound by the runtime, so it's hidden.
+    Listed once per process; restart the worker after changing the tool schemas."""
     global _specs
     if _specs is None:
         out = []
-        for t in (await c.list_tools()).tools:
+        async with session() as c:
+            listed = (await c.list_tools()).tools
+        for t in listed:
             params = json.loads(json.dumps(t.input_schema))
             params.get("properties", {}).pop("bag_id", None)
             params["required"] = [r for r in params.get("required", []) if r != "bag_id"]

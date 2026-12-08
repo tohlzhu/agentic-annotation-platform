@@ -1,4 +1,6 @@
 # Platform processes: MCP bag tools, Temporal workers per queue, mock model gateway.
+# Each component has its own ServiceAccount (deploy/k8s/serviceaccount-azure.yaml); only the io worker
+# holds PostgreSQL credentials. Containers run as the image's non-root user on a read-only root filesystem.
 # Rendered with envsubst; only the variables listed in deploy/README.md are substituted:
 #   envsubst '$AAP_IMAGE $AAP_DATA_ROOT $AZURE_STORAGE_ACCOUNT_NAME' < deploy/k8s/aap.yaml | kubectl apply -n aap -f -
 apiVersion: v1
@@ -13,6 +15,7 @@ data:
   AAP_TOOLS_URL: http://aap-tools:8080/mcp
   # model-gateway: the real gateway (deploy/k8s/tunnel.yaml); model-gateway-mock for load and chaos tests.
   MODEL_GATEWAY_BASE_URL: http://model-gateway:8000/v1
+  # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318   # spans are exported only when set
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -26,10 +29,17 @@ spec:
     metadata:
       labels: {<<: *labels, azure.workload.identity/use: "true"}
     spec:
-      serviceAccountName: aap
+      serviceAccountName: aap-tools
       nodeSelector: {pool: work}
       tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
       terminationGracePeriodSeconds: 30
+      # Spread over >= 2 work nodes so a Spot eviction takes at most half the replicas. A draining node is
+      # tainted and does not count, so its replacement pod waits for a new node instead of doubling up.
+      # Counted per ReplicaSet, so the pods of a rolling update are spread on their own.
+      topologySpreadConstraints:
+        - {maxSkew: 1, minDomains: 2, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule,
+           nodeTaintsPolicy: Honor, labelSelector: {matchLabels: *labels}, matchLabelKeys: [pod-template-hash]}
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: tools
           image: ${AAP_IMAGE}
@@ -38,6 +48,9 @@ spec:
           envFrom: [{configMapRef: {name: aap-config}}]
           readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
           resources: {requests: {cpu: "1", memory: 2Gi}, limits: {memory: 4Gi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 1Gi}}]
 ---
 apiVersion: v1
 kind: Service
@@ -59,24 +72,30 @@ spec:
     metadata:
       labels: {<<: *labels, azure.workload.identity/use: "true"}
     spec:
-      serviceAccountName: aap
+      serviceAccountName: aap-agent
       nodeSelector: {pool: work}
       tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
       terminationGracePeriodSeconds: 45   # worker drains in-flight activities for up to 30 s
+      # Spread over >= 2 work nodes so a Spot eviction takes at most half the replicas. A draining node is
+      # tainted and does not count, so its replacement pod waits for a new node instead of doubling up.
+      # Counted per ReplicaSet, so the pods of a rolling update are spread on their own.
+      topologySpreadConstraints:
+        - {maxSkew: 1, minDomains: 2, topologyKey: kubernetes.io/hostname, whenUnsatisfiable: DoNotSchedule,
+           nodeTaintsPolicy: Honor, labelSelector: {matchLabels: *labels}, matchLabelKeys: [pod-template-hash]}
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: worker
           image: ${AAP_IMAGE}
           args: [worker, --queues, agent]
           envFrom: [{configMapRef: {name: aap-config}}]
           env:
-            - name: PGPASSWORD
-              valueFrom: {secretKeyRef: {name: pg-app, key: password}}
-            - {name: AAP_PG_DSN, value: "postgresql://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
-            - {name: AAP_ICEBERG_CATALOG_URI, value: "postgresql+psycopg://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
             - {name: AAP_MAX_ACTIVITIES, value: "200"}
             - name: MODEL_GATEWAY_API_KEY   # only for gateways that require a key (e.g. a LiteLLM virtual key)
               valueFrom: {secretKeyRef: {name: model-gateway-key, key: api-key, optional: true}}
           resources: {requests: {cpu: "1", memory: 2Gi}, limits: {memory: 4Gi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 1Gi}}]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -90,23 +109,23 @@ spec:
     metadata:
       labels: {<<: *labels, azure.workload.identity/use: "true"}
     spec:
-      serviceAccountName: aap
+      serviceAccountName: aap-eval
       nodeSelector: {pool: work}
       tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
       terminationGracePeriodSeconds: 45
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: worker
           image: ${AAP_IMAGE}
           args: [worker, --queues, eval]
           envFrom: [{configMapRef: {name: aap-config}}]
           env:
-            - name: PGPASSWORD
-              valueFrom: {secretKeyRef: {name: pg-app, key: password}}
-            - {name: AAP_PG_DSN, value: "postgresql://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
-            - {name: AAP_ICEBERG_CATALOG_URI, value: "postgresql+psycopg://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
             - name: MODEL_GATEWAY_API_KEY   # only for gateways that require a key (e.g. a LiteLLM virtual key)
               valueFrom: {secretKeyRef: {name: model-gateway-key, key: api-key, optional: true}}
           resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 1Gi}}]
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -120,10 +139,11 @@ spec:
     metadata:
       labels: {<<: *labels, azure.workload.identity/use: "true"}
     spec:
-      serviceAccountName: aap
+      serviceAccountName: aap-io
       nodeSelector: {pool: work}
       tolerations: [{key: kubernetes.azure.com/scalesetpriority, operator: Equal, value: spot, effect: NoSchedule}]
       terminationGracePeriodSeconds: 45
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: worker
           image: ${AAP_IMAGE}
@@ -135,6 +155,43 @@ spec:
             - {name: AAP_PG_DSN, value: "postgresql://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
             - {name: AAP_ICEBERG_CATALOG_URI, value: "postgresql+psycopg://aap:$(PGPASSWORD)@pg-rw:5432/aap"}
           resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 1Gi}}]
+---
+# Batch and shard workflows only (no activities, no storage or database access), on the on-demand pool so
+# Spot evictions of the work pool never stall orchestration.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aap-control
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aap-worker-control
+  labels: &labels {app.kubernetes.io/name: aap-worker-control, app.kubernetes.io/part-of: aap}
+spec:
+  replicas: 1
+  selector: {matchLabels: *labels}
+  template:
+    metadata:
+      labels: *labels
+    spec:
+      serviceAccountName: aap-control
+      nodeSelector: {pool: platform}
+      terminationGracePeriodSeconds: 45
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: worker
+          image: ${AAP_IMAGE}
+          args: [worker, --queues, control]
+          envFrom: [{configMapRef: {name: aap-config}}]
+          resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {memory: 1Gi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: tmp, mountPath: /tmp}]
+      volumes: [{name: tmp, emptyDir: {sizeLimit: 1Gi}}]
 ---
 # Zero-cost backend with the same aliases (deploy/gateway/gateway-mock.yaml), for E3 / E5.
 #   kubectl create configmap gateway-mock -n aap --from-file=gateway.yaml=deploy/gateway/gateway-mock.yaml
@@ -151,15 +208,18 @@ spec:
       labels: *labels
     spec:
       nodeSelector: {pool: platform}
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: gateway
           image: ${AAP_IMAGE}
           args: [gateway, --config, /etc/aap/gateway.yaml, --host, 0.0.0.0, --port, "8000"]
           ports: [{containerPort: 8000, name: http}]
-          volumeMounts: [{name: config, mountPath: /etc/aap}]
+          volumeMounts: [{name: config, mountPath: /etc/aap}, {name: tmp, mountPath: /tmp}]
           readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
-          resources: {requests: {cpu: "1", memory: 1Gi}, limits: {memory: 2Gi}}
-      volumes: [{name: config, configMap: {name: gateway-mock}}]
+          resources: {requests: {cpu: 250m, memory: 1Gi}, limits: {memory: 2Gi}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      volumes: [{name: config, configMap: {name: gateway-mock}}, {name: tmp, emptyDir: {sizeLimit: 1Gi}}]
 ---
 apiVersion: v1
 kind: Service

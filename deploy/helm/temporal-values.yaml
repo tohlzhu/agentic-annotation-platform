@@ -1,6 +1,6 @@
 # helm upgrade --install temporal temporal/temporal --version 1.8.0 -n aap -f deploy/helm/temporal-values.yaml
 # Persistence on the CloudNativePG cluster from deploy/k8s/postgres.yaml (databases temporal and
-# temporal_visibility, owned by role aap; credentials from the operator-generated secret pg-app).
+# temporal_visibility, owned by role temporal; password from secret pg-temporal).
 server:
   nodeSelector: {pool: platform}
   config:
@@ -15,8 +15,8 @@ server:
             databaseName: temporal
             connectAddr: pg-rw:5432
             connectProtocol: tcp
-            user: aap
-            existingSecret: pg-app
+            user: temporal
+            existingSecret: pg-temporal
             secretKey: password
             createDatabase: false   # created by the CNPG Database resources
             manageSchema: true

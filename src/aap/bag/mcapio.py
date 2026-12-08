@@ -13,6 +13,7 @@ tools, agent) only relies on the convention, not on the dataset:
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Iterator
 from typing import IO, Any
 
@@ -93,7 +94,7 @@ class BagWriter:
         self._add(self._proto_channel(LIDAR_TOPIC, PointCloud), t_ns, msg.SerializeToString())
 
     def state(self, t_ns: int, values: dict[str, float | None]) -> None:
-        payload = {k: (None if values.get(k) is None or np.isnan(values[k]) else round(float(values[k]), 5))
+        payload = {k: (None if values.get(k) is None or not math.isfinite(values[k]) else round(float(values[k]), 5))
                    for k in STATE_FIELDS}
         self._add(self._json_channel(STATE_TOPIC, _STATE_SCHEMA), t_ns, json.dumps(payload).encode())
 
@@ -153,5 +154,7 @@ def summary(stream: IO[bytes]) -> dict:
 
 def pointcloud_xyzi(msg: PointCloud) -> np.ndarray:
     """Decode a PointCloud written by BagWriter into an (N, 4) float32 array."""
-    arr = np.frombuffer(msg.data, dtype="<f4")
-    return arr.reshape(-1, msg.point_stride // 4)[:, :4]
+    stride = msg.point_stride
+    if stride < 16 or stride % 4 or len(msg.data) % stride:
+        raise ValueError(f"unsupported PointCloud layout: point_stride={stride}, {len(msg.data)} bytes of data")
+    return np.frombuffer(msg.data, dtype="<f4").reshape(-1, stride // 4)[:, :4]

@@ -1,5 +1,7 @@
 # Model gateway aliases. Workloads only ever see the alias names; swap the backend
 # (Foundry, LiteLLM, vLLM, ...) here without touching agent code.
+# `backend` labels the upstream (azure_foundry and openai_compatible share one code path);
+# `auth` (entra, api_key, none) decides how the gateway authenticates to it.
 aliases:
   annotator-vlm:
     backend: azure_foundry

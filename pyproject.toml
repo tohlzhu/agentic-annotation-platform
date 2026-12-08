@@ -31,7 +31,6 @@ dependencies = [
   "pyyaml",
   "opentelemetry-sdk",
   "opentelemetry-exporter-otlp-proto-http",
-  "kubernetes",
   "jsonschema",
 ]
 
