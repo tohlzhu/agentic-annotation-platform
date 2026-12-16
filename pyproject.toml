@@ -28,6 +28,7 @@ dependencies = [
   "psycopg[binary,pool]",
   "pyiceberg[sql-postgres,pyarrow]",
   "pydantic",
+  "pyjwt[crypto]",
   "pyyaml",
   "opentelemetry-sdk",
   "opentelemetry-exporter-otlp-proto-http",

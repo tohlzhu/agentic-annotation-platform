@@ -8,7 +8,9 @@ messages without scanning the MCAP; images are rendered on demand by the tools.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import itertools
 import json
 import math
 
@@ -59,8 +61,30 @@ def _write_parquet(target: str, table: pa.Table) -> None:
     storage.write_bytes(target, buf.getvalue())
 
 
-def build_index(bag_id: str, signal_hz: float = 10.0) -> dict:
-    src = bag_uri(bag_id)
+def _sample(grid, times, values):
+    """Reject ambiguous duplicate stamps and never bridge a gap longer than one second."""
+    ok = np.isfinite(values)
+    input_times = times
+    times, idx, counts = np.unique(times[ok], return_index=True, return_counts=True)
+    original = values[ok]
+    values = original[idx]
+    for i in np.flatnonzero(counts > 1):
+        if not np.all(original[times[i] == np.asarray(input_times)[ok]] == values[i]):
+            values[i] = np.nan
+    v = np.interp(grid, times, values, left=np.nan, right=np.nan)
+    pos = np.searchsorted(times, grid)
+    exact = np.isin(grid, times)
+    gap = times[pos.clip(max=len(times)-1)] - times[(pos-1).clip(min=0)]
+    v[(gap > 1.0) & ~exact] = np.nan
+    return v, np.where(~np.isfinite(v), 0, np.where(exact, 2, 1))
+
+
+def build_index(bag_id: str, signal_hz: float = 10.0, *, local_path: str | None = None,
+                checksum: str | None = None) -> dict:
+    src = local_path or bag_uri(bag_id)
+    if not checksum:
+        with storage.open_uri(src) as f:
+            checksum = hashlib.file_digest(f, "sha256").hexdigest()
     with storage.open_uri(src) as f:
         summ = summary(f)
     start, end = summ["start_ns"], summ["end_ns"]
@@ -102,7 +126,7 @@ def build_index(bag_id: str, signal_hz: float = 10.0) -> dict:
         for k, name in enumerate(STATE_FIELDS):
             ok = ~np.isnan(sv[:, k])
             if ok.sum() >= 2:
-                cols[name] = np.interp(grid, st[ok], sv[ok, k], left=np.nan, right=np.nan)
+                cols[name], cols["quality_"+name] = _sample(grid, st, sv[:, k])
                 available.append(name)
             else:
                 cols[name] = np.full(len(grid), np.nan)
@@ -110,8 +134,8 @@ def build_index(bag_id: str, signal_hz: float = 10.0) -> dict:
         g = np.array(gnss, dtype=float)
         gt = (g[:, 0] - start) / 1e9
         x, y = _enu(g[:, 1], g[:, 2])
-        cols["lat"], cols["lon"], cols["x_m"], cols["y_m"] = (
-            np.interp(grid, gt, v, left=np.nan, right=np.nan) for v in (g[:, 1], g[:, 2], x, y))
+        for name, vec in zip(("lat","lon","x_m","y_m"), (g[:,1],g[:,2],x,y)):
+            cols[name], cols["quality_"+name] = _sample(grid, gt, vec)
         available += ["lat", "lon", "x_m", "y_m"]
     _write_parquet(index_uri(bag_id, "signals.parquet"), pa.table({k: pa.array(v) for k, v in cols.items()}))
 
@@ -124,7 +148,11 @@ def build_index(bag_id: str, signal_hz: float = 10.0) -> dict:
         distance = round(float(np.nansum(np.hypot(np.diff(cols["x_m"]), np.diff(cols["y_m"])))), 1)
     manifest = {
         "bag_id": bag_id,
-        "index_version": INDEX_VERSION,
+        "index_version": INDEX_VERSION, "checksum": checksum,
+        "quality": {"duplicate_stamps": len(state_t)-len(set(state_t)),
+                    "reversed_stamps": sum(a>b for a,b in itertools.pairwise(state_t)),
+                    "max_gap_s": max(((b-a)/1e9 for a,b in itertools.pairwise(state_t)), default=0),
+                    "missing": {k:int(np.isnan(cols[k]).sum()) for k in available}},
         "source": summ["metadata"],
         "start_ns": start,
         "end_ns": end,

@@ -386,3 +386,42 @@ def test_env_expansion(tmp_path, monkeypatch):
 def test_config_is_validated(alias):
     with pytest.raises(pydantic.ValidationError):
         GatewayConfig.model_validate({"aliases": {"a": alias}})
+
+
+@pytest.mark.parametrize("reply", [200, 504])
+async def test_meter_preserves_unsettled_reservations_on_restart(tmp_path, reply):
+    state = str(tmp_path / "ledger.json")
+    seen = []
+
+    def upstream(request):
+        seen.append(request)
+        body = _ok()
+        del body["usage"]
+        return httpx.Response(reply, json=body)
+
+    body = {"model": "annotator-vlm", "messages": [], "max_tokens": 10}
+    headers = {"x-aap-call": "activity-1", "x-aap-batch": "pilot", "x-aap-limit": ".01"}
+    for status in (reply, 409):
+        app = create_app(_config(budget_usd=.01, state_file=state),
+                         transport=httpx.MockTransport(upstream), credential=FakeCredential())
+        async with _client(app) as c:
+            result = await c.post("/v1/chat/completions", headers=headers, json=body)
+            assert result.status_code == status
+            bill = (await c.get("/v1/budget")).json()
+            assert bill["reserved_usd"] > 0 and bill["pending_count"] == 1
+    assert len(seen) == 1
+    assert json.loads(next((tmp_path / "charges").glob("*/*.json")).read_bytes())["pending"]
+
+
+def test_two_meter_instances_share_pending_state(tmp_path):
+    from aap.gateway.limits import BudgetExhausted
+
+    state = str(tmp_path / "shared.json")
+    first, second = Budget(1, state), Budget(1, state)
+    first.reserve(.7, "a")
+    with pytest.raises(BudgetExhausted):
+        second.reserve(.4, "b")
+    first.settle("a", .5)
+    second.reserve(.4, "b")
+    second.settle("b", .35)
+    assert Budget(1, state).spent == pytest.approx(.85)

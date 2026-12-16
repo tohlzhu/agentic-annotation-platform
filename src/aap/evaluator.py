@@ -17,13 +17,12 @@ import json
 
 import numpy as np
 
-from aap import llm, recipes
+from aap import llm, recipes, traffic
 from aap.agent.graph import data_uri
 from aap.tools import bagtools
 
 ACCEPT, RETRY, REVIEW = "accept", "retry", "review"
-TIME_TOL_S = 0.05      # frame / BEV timestamps are reported with ms precision
-WINDOW_TOL_S = 0.5
+TIME_TOL_S = 0.0      # frame / BEV timestamps are reported with ms precision
 
 JUDGE_PROMPT = (
     "You review an automatic annotation of a recorded drive of an autonomous-driving test vehicle. "
@@ -41,21 +40,64 @@ def _cites(ref: dict, item: dict) -> bool:
     return ref["source"] == "bev" or ref.get("camera") == item["camera"]
 
 
-def check_evidence(annotation: dict, evidence: list[dict]) -> list[str]:
-    images = [e for e in evidence if e["kind"] in ("frame", "bev")]
-    windows = [e["window_s"] for e in evidence if e["kind"] in ("signal", "trajectory")]
-    issues = []
+def supporting(annotation: dict, evidence: list[dict], recipe: dict | None = None):
+    """Bind each citation to a fetched item before judging the annotation."""
+    rules = (recipe or {}).get("rules", {}).get("events", {})
     for path, claim in recipes.claims(annotation):
+        column = rules.get(claim.get("type"),{}).get("signal")
+        matched = False
         for j, ref in enumerate(claim["evidence"]):
-            t = ref["t_s"]
-            if ref["source"] in ("frame", "bev"):
-                ok = any(_cites(ref, e) for e in images)
+            t, end = ref["t_s"], ref.get("end_s")
+            reason, item = "", None
+            if ref["source"] in ("frame","bev"):
+                item = next((e for e in evidence if _cites(ref,e)),None)
+            elif end is None:
+                reason = "missing_end"
+            elif column and (end < claim["start_s"] or t > claim["end_s"]):
+                reason = "event_window"
             else:
-                end = ref.get("end_s", t)
-                ok = any(lo - WINDOW_TOL_S <= t <= end <= hi + WINDOW_TOL_S for lo, hi in windows)
-            if not ok:
-                issues.append(f"{path}/evidence/{j}: {ref['source']} at t_s={t} was not fetched in this session")
-    return issues
+                for e in evidence:
+                    if e["kind"] != ref["source"]:
+                        continue
+                    lo,hi = e["window_s"]
+                    if lo <= t <= end <= hi:
+                        if column and ref["source"]=="signal" and column not in e.get("signals",[]):
+                            reason = "signal_column"
+                            continue
+                        matched = matched or ref["source"]=="signal"
+                        item, reason = e, ""
+                        break
+            if item is None:
+                reason = f"{ref['source']} at t_s={t} was not fetched in this session" + (f" ({reason})" if reason else "")
+            yield f"{path}/evidence/{j}",item,reason
+        if column and not matched:
+            yield path, None, f"missing_signal_support {column}"
+
+
+def evidence_ids(recipe, annotation, evidence):
+    return {path:it.get("id") for path,it,why in supporting(annotation,evidence,recipe) if not why}
+
+
+def check_evidence(annotation: dict, evidence: list[dict], recipe: dict | None = None) -> list[str]:
+    claims = recipes.claims(annotation)
+    if not claims and (recipe or {}).get("evidence_required",True):
+        return ["missing_claims"]
+    errors = [f"{p}: {why}" for p,_,why in supporting(annotation,evidence,recipe) if why]
+    errors.extend(f"{p}: empty_evidence" for p,c in claims if not c["evidence"])
+    corner = annotation.get("corner_case",{})
+    if corner.get("is_corner_case") and (not corner.get("evidence") or "confidence" not in corner):
+        errors.append("corner_case: missing_support")
+    return errors
+
+
+def validate_review(recipe, record):
+    ann = record["annotation"]
+    errors = recipes.validate_annotation(recipe, ann, record["duration_s"])
+    if errors:
+        return errors
+    signals = bagtools.load_signals(record["bag_id"])
+    return (check_evidence(ann,record["evidence"],recipe) + check_rules(recipe,ann,signals)
+            + unverifiable(recipe,ann,signals) + traffic.checks(ann,record.get("source",{}),human=True))
 
 
 def _ruled(recipe: dict, annotation: dict) -> list[tuple[str, dict, dict]]:
@@ -81,7 +123,17 @@ def check_rules(recipe: dict, annotation: dict, signals: dict[str, np.ndarray]) 
         if not sel.any():
             issues.append(f"{path} ({ev['type']}): no {rule['signal']} samples in the event window")
             continue
+        window=(t>=ev["start_s"]) & (t<=ev["end_s"])
+        quality=signals.get("quality_"+rule["signal"])
+        if quality is not None and not np.any(quality[window]==2):
+            issues.append(f"{path}: no measured samples inside event")
+            continue
+        if not np.isfinite(v[window]).all():
+            issues.append(f"{path}: missing samples inside event")
+            continue
         w = v[sel]
+        if ev["type"] == "stop" and not (w[0] > 0.5 and w[-1] <= 0.5):
+            issues.append(f"{path}: stop requires motion followed by rest")
         what = f"{path} ({ev['type']} {ev['start_s']}-{ev['end_s']} s)"
         if "min_le" in rule and not w.min() <= rule["min_le"]:
             issues.append(f"{what}: min {rule['signal']} is {w.min():.2f}, expected <= {rule['min_le']}")
@@ -122,7 +174,7 @@ def _verdict(content: str | None) -> dict:
     return {"agree": out["agree"], "score": out.get("score"), "issues": issues}
 
 
-async def judge(recipe: dict, annotation: dict, evidence: list[dict], run_id: str) -> tuple[dict, dict]:
+async def judge(recipe: dict, annotation: dict, evidence: list[dict], run_id: str, **options) -> tuple[dict, dict]:
     refs = [r for _p, c in recipes.claims(annotation) for r in c["evidence"] if r["source"] in ("frame", "bev")]
     images, seen = [], set()
     for e in evidence:
@@ -143,24 +195,31 @@ async def judge(recipe: dict, annotation: dict, evidence: list[dict], run_id: st
         parts += [{"type": "text", "text": caption}, {"type": "image_url", "image_url": {"url": uri}}]
     msg, usage = await llm.chat(recipe["judge_alias"], [{"role": "system", "content": JUDGE_PROMPT},
                                                         {"role": "user", "content": parts}],
-                                run_id=run_id, response_format={"type": "json_object"}, max_tokens=512)
+                                run_id=run_id, response_format={"type": "json_object"}, max_tokens=512, **options)
     return {**_verdict(msg["content"]), "images": len(images)}, usage
 
 
 async def evaluate(recipe: dict, task_id: str, bag_id: str, annotation: dict, evidence: list[dict],
-                   attempt: int, run_id: str) -> dict:
+                   attempt: int, run_id: str, **options) -> dict:
     signals = await asyncio.to_thread(bagtools.load_signals, bag_id)
-    checks = {"evidence": check_evidence(annotation, evidence),
+    checks = {"evidence": check_evidence(annotation, evidence, recipe),
               "rules": check_rules(recipe, annotation, signals),
               "unverifiable": unverifiable(recipe, annotation, signals),
               "confidence": low_confidence(recipe, annotation)}
-    result: dict = {"checks": checks, "judge": None, "usage": {}}
+    checks["unverifiable"].extend(traffic.checks(annotation,options.pop("source",{})))
+    if annotation.get("corner_case",{}).get("is_corner_case","missing") is None:
+        checks["unverifiable"].append("corner_case: undecidable")
+    links = evidence_ids(recipe,annotation,evidence)
+    result: dict = {"checks": checks, "judge": None, "usage": {}, "evidence_ids":links}
     if checks["rules"] and attempt == 1:
         return {**result, "verdict": RETRY}
     if any(checks.values()):
         return {**result, "verdict": REVIEW}
     if sampled(task_id, recipe["acceptance"]["judge_sample_rate"]):
-        result["judge"], result["usage"] = await judge(recipe, annotation, evidence, run_id)
+        result["judge"], result["usage"] = await judge(recipe, annotation, evidence, run_id, **options)
+        if result["usage"].get("unknown"):
+            checks["unverifiable"].append("judge_usage_unknown")
+            return {**result,"verdict":REVIEW}
         if not result["judge"]["agree"]:
             return {**result, "verdict": REVIEW}
     return {**result, "verdict": ACCEPT}

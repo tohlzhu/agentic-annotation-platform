@@ -69,11 +69,17 @@ class BagWorkflow:
     def __init__(self) -> None:
         self._decision: dict | None = None
         self._phase = "agent"
+        self._preview = None
+
+    @workflow.query
+    def preview(self) -> dict | None:
+        return self._preview
 
     @workflow.signal
     def review_decision(self, decision: dict) -> None:
         """{"accept": bool, "note": str} from a reviewer (aap review ...)."""
-        self._decision = decision
+        if self._decision is None:
+            self._decision = decision
 
     @workflow.query
     def phase(self) -> str:
@@ -84,11 +90,17 @@ class BagWorkflow:
         info = workflow.info()
         started = workflow.now()
         task_id, rv = inp["task_id"], inp["recipe_version"]
-        bag_id = task_id.split("~", 1)[0]
+        member = inp.get("member") or {}
+        bag_id = member.get("bag_id") or task_id.split("~", 1)[0]
         state: dict = {"task_id": task_id, "bag_id": bag_id, "recipe_version": rv}
         recipe, evaluation, eval_usage, error, attempts = None, None, {}, None, 0
         try:
-            recipe = recipes.get(rv)
+            recipe = inp.get("recipe") or recipes.get(rv)
+            if inp.get("recipe"):
+                state.update(recipe=recipe, source=member.get("source",{}),
+                             batch_id=inp.get("batch_id"), batch_budget=inp.get("budget"), model_version=inp.get("model_version"))
+            if member.get("fault"):
+                raise ApplicationError("Simulated missing index", type="MissingIndex", non_retryable=True)
             g = graph(GRAPH_NAME).compile()
             while True:
                 attempts += 1
@@ -96,6 +108,8 @@ class BagWorkflow:
                 # Each step is a call_model and a call_tools superstep; observe, finalize and repair fit the slack.
                 limit = 2 * (state.get("max_steps") or recipe["budget"]["max_steps"]) + 10
                 state = await g.ainvoke(state, {"recursion_limit": limit})
+                if state.get("failure"):
+                    raise ApplicationError(state["failure"], type=state["failure"], non_retryable=True)
                 if state["status"] != "submitted":
                     status = "invalid"
                     break
@@ -103,10 +117,12 @@ class BagWorkflow:
                 evaluation = await workflow.execute_activity(
                     activities.evaluate_annotation,
                     {"task_id": task_id, "bag_id": bag_id, "recipe_version": rv, "attempt": attempts,
-                     "annotation": state["annotation"], "evidence": state["evidence"]},
+                     "annotation": state["annotation"], "evidence": state["evidence"],
+                     "recipe":recipe, "source":state.get("source",{}),
+                     "batch_id":inp.get("batch_id"),"budget":inp.get("budget"),"judge_version":inp.get("judge_version")},
                     # A dispatch can be lost while Temporal's store is slow: the attempt counts as started but
                     # no worker runs it. The heartbeat timeout retries it after 30 s instead of 3 minutes.
-                    task_queue=EVAL_QUEUE, start_to_close_timeout=timedelta(minutes=3),
+                    task_queue=EVAL_QUEUE, start_to_close_timeout=timedelta(minutes=4),
                     heartbeat_timeout=timedelta(seconds=30), retry_policy=_EVAL_RETRY)
                 eval_usage = llm.add_usage(eval_usage, evaluation["usage"])
                 if evaluation["verdict"] == evaluator.RETRY:
@@ -117,7 +133,26 @@ class BagWorkflow:
                              "force_submit": False, "repairs": 0, "annotation": None, "status": "", "retrying": True}
                     evaluation = None
                     continue
+                self._preview = {"task_id":task_id,"bag_id":bag_id,"status":"needs_review",
+                                 "revision":0,"annotation":state["annotation"],"evidence":state["evidence"],
+                                 "evaluation":evaluation,"tool_log":state["tool_log"],"recipe":recipe,
+                                 "duration_s":state["duration_s"],"source":member.get("source",{})}
                 status = "accepted" if evaluation["verdict"] == evaluator.ACCEPT else await self._review(inp)
+                if self._decision and status == "accepted":
+                    if "annotation" in self._decision:
+                        candidate = {**self._preview,"annotation":self._decision["annotation"]}
+                        errors = await workflow.execute_activity(activities.validate_decision,candidate,
+                            task_queue=EVAL_QUEUE,start_to_close_timeout=timedelta(minutes=1),retry_policy=_EVAL_RETRY)
+                        if errors:
+                            status = "needs_review"
+                            self._decision = None
+                        else:
+                            state["annotation"] = candidate["annotation"]
+                    elif any(evaluation["checks"].get(k) for k in ("evidence","rules","unverifiable")):
+                        status = "needs_review"
+                if status == "needs_review":
+                    self._decision = None
+                self._preview = None
                 break
         except (ActivityError, ApplicationError, GraphRecursionError) as e:
             status, error = "failed", _error_of(e)
@@ -136,6 +171,10 @@ class BagWorkflow:
             "started_at": started.isoformat(), "finished_at": finished.isoformat(),
             "elapsed_s": round((finished - started).total_seconds(), 3),
         }
+        if inp.get("recipe"):
+            record.update(source=member["source"], source_key=member.get("source_key"), recipe=recipe,
+                          model_version=inp["model_version"],judge_version=inp.get("judge_version"),tools_version=inp["tools_version"],
+                          calls=state.get("calls",[]),duration_s=state.get("duration_s"))
         await workflow.execute_activity(activities.commit_result, record, task_queue=IO_QUEUE,
                                         start_to_close_timeout=timedelta(minutes=1), retry_policy=_IO_RETRY)
         self._phase = "done"
@@ -155,6 +194,8 @@ class BagWorkflow:
             await workflow.wait_condition(lambda: self._decision is not None, timeout=timedelta(seconds=wait_s))
         except TimeoutError:
             return "needs_review"
+        if self._decision.get("undecidable"):
+            return "undecidable"
         return "accepted" if self._decision.get("accept") else "rejected"
 
 
@@ -171,7 +212,9 @@ class ShardWorkflow:
     def __init__(self, inp: dict) -> None:
         self._paused = inp.get("paused", False)
         self._gen = inp.get("gen", 0)
-        self._queue: deque[str] = deque()
+        self._budget = inp.get("budget")
+        self._reason = None
+        self._queue: deque[str | dict] = deque()
         self._totals: dict = {"counts": {}, "usage": {}}
 
     @workflow.signal
@@ -179,25 +222,44 @@ class ShardWorkflow:
         """{"paused": bool, "gen": int} from the batch; older generations are ignored."""
         if state["gen"] > self._gen:
             self._paused, self._gen = state["paused"], state["gen"]
+            self._budget = state.get("budget")
 
     @workflow.query
     def progress(self) -> dict:
         return {**self._totals, "paused": self._paused, "queued": len(self._queue)}
 
-    async def _bag(self, task_id: str, inp: dict) -> None:
+    async def _bag(self, item: str | dict, inp: dict) -> None:
+        member = item if isinstance(item,dict) else {}
+        task_id = member.get("task_id") or item
         rv = inp["recipe_version"]
+        if member.get("unsettled"):
+            self._totals=_merge(self._totals,{"counts":{"failed":1},"usage":{}})
+            return
+        if member.get("reusable"):
+            self._totals = _merge(self._totals, {"counts":{"already_done":1},"usage":{}})
+            return
         try:
             res = await workflow.execute_child_workflow(
                 BagWorkflow.run, {"task_id": task_id, "recipe_version": rv, "batch_id": inp["batch_id"],
-                                  "review_wait_s": inp.get("review_wait_s", 0)},
+                                  "review_wait_s": inp.get("review_wait_s", 0), "member":member, **inp.get("runtime",{}), "budget":self._budget},
                 id=f"bag/{rv}/{task_id}", task_queue=AGENT_QUEUE,
                 id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE_FAILED_ONLY)
             part = {"counts": {res["status"]: 1}, "usage": res["usage"]}
         except WorkflowAlreadyStartedError:
-            part = {"counts": {"already_done": 1}, "usage": {}}
+            for attempt in range(180):
+                status = await workflow.execute_activity(activities.await_result,
+                    {"task_id":task_id,"recipe_version":rv,"workflow_id":f"bag/{rv}/{task_id}",
+                     "source_key":member.get("source_key")},task_queue=IO_QUEUE,
+                    start_to_close_timeout=timedelta(seconds=30),retry_policy=_IO_RETRY)
+                if status != "waiting":
+                    break
+                await workflow.sleep(min(1+attempt,10))
+            else:
+                raise ApplicationError("Timed out waiting for source task",type="OwnerTimeout")
+            part = {"counts": {status: 1}, "usage": {}}
         except ChildWorkflowError as e:
             if _budget_exhausted(e):
-                self._queue.appendleft(task_id)  # its failed run may be re-run (ALLOW_DUPLICATE_FAILED_ONLY)
+                self._queue.appendleft(item)  # its failed run may be re-run (ALLOW_DUPLICATE_FAILED_ONLY)
                 await self._pause_for_budget()
                 return
             part = {"counts": {"failed": 1}, "usage": {}}
@@ -211,7 +273,7 @@ class ShardWorkflow:
         parent = workflow.info().parent
         if parent:
             try:
-                await workflow.get_external_workflow_handle(parent.workflow_id).signal(BatchWorkflow.pause)
+                await workflow.get_external_workflow_handle(parent.workflow_id).signal(BatchWorkflow.pause,"budget")
             except FailureError:
                 workflow.logger.warning("could not pause batch %s", parent.workflow_id)
 
@@ -220,6 +282,9 @@ class ShardWorkflow:
         task_ids = await workflow.execute_activity(activities.load_shard, inp["shard_uri"], task_queue=IO_QUEUE,
                                                    start_to_close_timeout=timedelta(minutes=1),
                                                    retry_policy=_IO_RETRY)
+        if inp.get("retry"):
+            for member in task_ids:
+                member.pop("fault",None)
         self._queue.extend(task_ids)
         window = inp.get("bag_window", 50)
         pending: list[asyncio.Task] = []  # a list, not a set: iteration order must replay identically
@@ -240,11 +305,13 @@ class BatchWorkflow:
     def __init__(self, inp: dict) -> None:
         self._paused = inp.get("paused", False)
         self._gen = inp.get("gen", 0)
+        self._budget = inp.get("budget")
+        self._reason = None
         self._running: dict[str, workflow.ChildWorkflowHandle] = {}
         self._state: dict = {}
 
     def _pause_state(self) -> dict:
-        return {"paused": self._paused, "gen": self._gen}
+        return {"paused": self._paused, "gen": self._gen,"budget":self._budget}
 
     @staticmethod
     async def _send(handle: workflow.ChildWorkflowHandle, state: dict) -> None:
@@ -260,16 +327,21 @@ class BatchWorkflow:
             await self._send(self._running[wid], state)
 
     @workflow.signal
-    async def pause(self) -> None:
+    async def pause(self, reason: str = "operator") -> None:
+        self._reason = reason
         await self._set_paused(True)
 
     @workflow.signal
-    async def resume(self) -> None:
+    async def resume(self, budget: float | None = None) -> None:
+        if budget:
+            self._budget = budget
+        self._reason = None
         await self._set_paused(False)
 
     @workflow.query
     def progress(self) -> dict:
-        return {**self._state, "paused": self._paused, "running_shards": sorted(self._running)}
+        return {**{k:v for k,v in self._state.items() if k!="recipe"}, **self._pause_state(),
+                "pause_reason":self._reason,"running_shards":sorted(self._running)}
 
     async def _shard(self, index: int, inp: dict) -> None:
         batch_id = inp["batch_id"]
@@ -279,7 +351,9 @@ class BatchWorkflow:
             ShardWorkflow.run, {"batch_id": batch_id, "recipe_version": inp["recipe_version"],
                                 "shard_uri": results.shard_uri(self._state["shard_prefix"], index),
                                 "bag_window": inp.get("bag_window", 50),
-                                "review_wait_s": inp.get("review_wait_s", 0), **sent},
+                                "review_wait_s": inp.get("review_wait_s", 0), "retry":inp.get("retry",False),
+                                "runtime":{k:self._state[k] for k in ("recipe","model_version","judge_version","tools_version","budget")
+                                           if k in self._state}, **sent},
             id=wid, task_queue=CONTROL_QUEUE)
         self._running[wid] = handle
         try:
@@ -297,7 +371,7 @@ class BatchWorkflow:
         self._state = inp.get("state") or {}
         if not self._state:
             plan = await workflow.execute_activity(
-                activities.plan_shards, {"batch_id": inp["batch_id"], "manifest_uri": inp["manifest_uri"],
+                activities.plan_shards, {**inp,
                                          "shard_size": _positive(inp, "shard_size", 500)},
                 task_queue=IO_QUEUE, start_to_close_timeout=timedelta(minutes=10), retry_policy=_IO_RETRY)
             self._state = {**plan, "next_shard": 0, "shards_done": 0, "counts": {}, "usage": {}}
@@ -325,8 +399,9 @@ class BatchWorkflow:
         if inp.get("export", True):
             export = await workflow.execute_activity(
                 activities.export_batch, {"batch_id": inp["batch_id"], "recipe_version": inp["recipe_version"]},
-                task_queue=IO_QUEUE, start_to_close_timeout=timedelta(minutes=30), retry_policy=_IO_RETRY)
-        return {**self._state, "export": export}
+                task_queue=IO_QUEUE, start_to_close_timeout=timedelta(minutes=30),
+                heartbeat_timeout=timedelta(seconds=60),retry_policy=_IO_RETRY)
+        return {**{k:v for k,v in self._state.items() if k!="recipe"}, "export": export}
 
 
 WORKFLOWS = [BatchWorkflow, ShardWorkflow, BagWorkflow]

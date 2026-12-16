@@ -2,7 +2,7 @@
 # recipe_version = version + "+" + first 8 hex chars of sha256(recipe.yaml, schema, prompt),
 # so any edit produces new workflow ids and results instead of overwriting earlier ones.
 name: scene-event-tagging
-version: 0.1.1
+version: 0.2.0
 description: Scene attributes, ego-vehicle driving events and a corner-case flag for one bag.
 model_alias: annotator-vlm
 judge_alias: judge-llm

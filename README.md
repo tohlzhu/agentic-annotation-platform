@@ -1,6 +1,8 @@
 # Agentic Data Processing & Annotation Platform
 
-面向自动驾驶数据产线的开源智能体标注平台（PoC）。
+面向自动驾驶数据产线的开源智能体标注平台（试点版）。
+
+[试点操作手册](docs/pilot.md) 介绍 Web 工作台、候选片段、复核、发布回执、Airflow 与 Spark 集成及质量评测。原始设计和 PoC 报告保留当时的验证口径。
 
 每个 bag 内运行一个有预算上限的多模态 agent：
 
@@ -68,6 +70,17 @@ deploy/                                    Helm values、Kubernetes 清单、网
 tests/                                     单元与工作流测试（Temporal 测试环境 + mock 网关）
 ```
 
+## 浏览器演示
+
+安装 Python 3.12、uv 和 Temporal CLI 后，在仓库根目录运行以下命令。
+
+```bash
+uv sync --frozen
+uv run aap demo --root data/pilot
+```
+
+访问 http://127.0.0.1:8090 ，新建批次后选择 `driving.jsonl`。默认使用合成驾驶数据和本地模型替身。可在另一个终端运行 `uv run python examples/demo_cycle.py --budget-pause`，自动验证重复提交、预算恢复、复核、失败重试、交付、反馈和回收。按 Ctrl+C 停止服务。
+
 ## 本地快速开始（mock 模型，无云依赖）
 
 需要 Python 3.12、[uv](https://docs.astral.sh/uv/)、Docker 和 [Temporal CLI](https://docs.temporal.io/cli)。
@@ -96,7 +109,7 @@ uv run aap submit --batch-id demo --manifest manifests/demo.txt --recipe recipes
 uv run aap report --batch-id demo --recipe-version <submit 输出中的 recipe_version>
 
 # 事后复核：逐个接受或拒绝 needs_review 的任务，再重导出批次
-uv run aap review --task-id <task_id> --recipe-version <recipe_version> --accept
+uv run aap review --task-id "$TASK_ID" --recipe-version "$RECIPE_VERSION" --revision 1 --accept --note "证据已核实"
 uv run aap export --batch-id demo --recipe-version <recipe_version>
 ```
 

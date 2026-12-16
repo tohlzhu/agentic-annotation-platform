@@ -1,0 +1,12 @@
+name: traffic-analysis
+version: 1.0.0
+description: Multi-label scene mining, observed actor intent and engineering triage.
+model_alias: annotator-vlm
+judge_alias: judge-llm
+tools: [get_bag_overview, get_frames, get_lidar_bev, get_vehicle_signals, get_ego_trajectory]
+initial_frames: {cameras: [front_center, front], max_frames: 3, max_side: 800}
+budget: {max_steps: 6, max_images: 24, max_input_tokens: 80000, max_output_tokens: 2048, retry_extra_steps: 2}
+output_schema: schema.json
+prompt: prompt.md
+acceptance: {min_confidence: 0.7, judge_sample_rate: 0.2, judge_max_images: 4}
+rules: {events: {}}

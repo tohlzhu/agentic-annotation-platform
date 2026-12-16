@@ -60,7 +60,10 @@ async def mock_completion(body: dict, model: str, options: dict) -> dict:
     forced = body.get("tool_choice")
 
     message: dict = {"role": "assistant", "content": None}
-    if isinstance(forced, dict) and forced.get("function", {}).get("name") in tools:
+    if options.get("demo") and tools:
+        from aap.demo import annotation_turn
+        message["tool_calls"] = annotation_turn(body["messages"])
+    elif isinstance(forced, dict) and forced.get("function", {}).get("name") in tools:
         name = forced["function"]["name"]
         message["tool_calls"] = [_tool_call(name, example_from_schema(tools[name].get("parameters", {})))]
     elif tools:

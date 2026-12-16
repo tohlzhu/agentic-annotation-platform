@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import operator
 import time
@@ -27,8 +28,10 @@ from typing import Annotated, TypedDict
 from langgraph.graph import END, START, StateGraph
 from temporalio import activity
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import ApplicationError
 
 from aap import llm, recipes, storage
+from aap.gateway.limits import estimate_split
 from aap.tools import client as tools
 
 SUBMIT = "submit_annotation"
@@ -36,6 +39,13 @@ GRAPH_NAME = "annotator"
 
 
 class AgentState(TypedDict, total=False):
+    recipe: dict
+    source: dict
+    model_version: str
+    batch_id: str
+    batch_budget: float
+    failure: str
+    calls: Annotated[list[dict], operator.add]
     task_id: str
     bag_id: str
     recipe_version: str
@@ -100,9 +110,20 @@ def _evidence_of(name: str, result: dict) -> list[dict]:
     return []
 
 
+def bind(state, evidence):
+    for item in evidence:
+        item["source_version"] = state.get("source",{}).get("indexed_checksum",state["bag_id"])
+        item["id"] = hashlib.sha256(json.dumps(item,sort_keys=True).encode()).hexdigest()
+
+
+def call_options(state):
+    return {"aap_batch":state.get("batch_id"),"aap_limit":state.get("batch_budget"),
+            "aap_model":state.get("model_version") if state.get("model_version") != (state.get("recipe") or {}).get("model_alias") else None}
+
+
 async def observe(state: AgentState) -> dict:
     """Bag overview plus the initial keyframes: the context of the first model turn."""
-    recipe = recipes.get(state["recipe_version"])
+    recipe = state.get("recipe") or recipes.get(state["recipe_version"])
     init = recipe["initial_frames"]
     bag_id = state["bag_id"]
     log = []
@@ -113,20 +134,25 @@ async def observe(state: AgentState) -> dict:
             raise RuntimeError(f"get_bag_overview failed for {bag_id}: {overview}")
         log.append({"tool": "get_bag_overview", "ok": True, "ms": round((time.monotonic() - t0) * 1000),
                     "phase": "observe"})
+        expected = state.get("source",{}).get("indexed_checksum")
+        if expected and overview.get("checksum") != expected:
+            raise ApplicationError("Source revision changed",type="StaleSource",non_retryable=True)
         cams = overview["cameras"]
         cam = next((c for c in init["cameras"] if c in cams), cams[0] if cams else None)
         frames: dict = {"frames": []}
         if cam:
             t0 = time.monotonic()
             ok, frames = await tools.call(s, "get_frames", {"bag_id": bag_id, "camera": cam,
-                                                            "max_frames": init["max_frames"],
+                                                            "max_frames": min(init["max_frames"], recipe["budget"]["max_images"]),
                                                             "max_side": init["max_side"]})
             if not ok:
                 raise RuntimeError(f"initial get_frames failed for {bag_id}: {frames}")
             log.append({"tool": "get_frames", "ok": True, "ms": round((time.monotonic() - t0) * 1000),
                         "phase": "observe"})
     evidence = _evidence_of("get_frames", frames)
-    text = (f"Bag {bag_id}. Overview (from get_bag_overview):\n"
+    bind(state,evidence)
+    context = state.get("source",{}).get("context",{})
+    text = (f"Observed context: {json.dumps(context)}\nBag {bag_id}. Overview (from get_bag_overview):\n"
             f"{json.dumps(overview, separators=(',', ':'))}\n"
             + (f"Initial keyframes from camera {cam}:" if evidence else "This bag has no camera frames."))
     first = _image_message(evidence)
@@ -167,35 +193,56 @@ def _submit_tool(recipe: dict) -> dict:
 
 
 async def call_model(state: AgentState) -> dict:
-    recipe = recipes.get(state["recipe_version"])
+    recipe = state.get("recipe") or recipes.get(state["recipe_version"])
     budget = recipe["budget"]
     steps, usage = state.get("steps", 0), state.get("usage") or {}
-    # A retry pass starts with the image and token budgets spent; its extra steps are the only limit.
-    over_budget = not state.get("retrying") and (
-        state.get("images", 0) >= budget["max_images"]
-        or usage.get("prompt_tokens", 0) + usage.get("last_prompt_tokens", 0) >= budget["max_input_tokens"])
-    force = state.get("force_submit", False) or steps + 1 >= state["max_steps"] or over_budget
+    force = (state.get("force_submit",False) or steps + 1 >= state["max_steps"] or
+             (not state.get("retrying") and state.get("images",0) >= budget["max_images"]))
     system = {"role": "system", "content": Template(recipe["prompt"]).safe_substitute(
         max_steps=state["max_steps"], max_images=budget["max_images"])}
-    specs = await tools.specs(recipe["tools"])
-    messages = await asyncio.to_thread(_resolve_images, state["messages"])
-    msg, u = await llm.chat(
-        recipe["model_alias"], [system, *messages], run_id=_run_id(),
-        tools=[*specs, _submit_tool(recipe)],
-        tool_choice={"type": "function", "function": {"name": SUBMIT}} if force else "required",
-        max_tokens=budget["max_output_tokens"])
-    total = llm.add_usage(usage, u)
+    specs = [*await tools.specs(recipe["tools"]), _submit_tool(recipe)]
+    prompt = [system, *state["messages"]]
+    estimate = estimate_split({"messages":prompt,"tools":specs})[0]
+    info = activity.info()
+    call = {"step":steps+1,"attempt":info.attempt,"run":info.workflow_run_id,
+            "estimated_input":estimate,"phase":"agent"}
+    def stop(reason):
+        return {"failure":reason, "messages":[{"role":"assistant","content":""}],
+                "calls":[{**call,"error":reason}]}
+    if steps >= state["max_steps"] or usage.get("prompt_tokens",0) + max(
+            estimate, usage.get("last_prompt_tokens",0)) > budget["max_input_tokens"]:
+        return stop("TaskLimitExceeded")
+    messages = await asyncio.to_thread(_resolve_images, prompt)
+    try:
+        msg, u = await llm.chat(
+            recipe["model_alias"], messages, run_id=_run_id(), tools=specs,
+            tool_choice={"type":"function","function":{"name":SUBMIT}} if force else "required",
+            max_tokens=budget["max_output_tokens"], **call_options(state))
+    except ApplicationError as exc:
+        if exc.non_retryable:
+            return stop(exc.type)
+        raise
+    call.update(u.pop("_details",{}))
+    total = llm.add_usage(usage,u)
     total["last_prompt_tokens"] = u["prompt_tokens"]
-    return {"messages": [msg], "steps": steps + 1, "usage": total}
+    out = {"messages":[msg], "steps":steps+1, "usage":total,"calls":[{**call,**u}]}
+    if u.get("unknown"):
+        out["failure"] = "UsageUnknown"
+    elif total["prompt_tokens"] > budget["max_input_tokens"] or u["completion_tokens"]>budget["max_output_tokens"]:
+        out["failure"] = "TaskLimitExceeded"
+    elif force and not any(c["function"]["name"] == SUBMIT for c in msg.get("tool_calls", [])):
+        out["failure"] = "ForcedSubmissionIgnored"
+    return out
 
 
 async def call_tools(state: AgentState) -> dict:
-    recipe = recipes.get(state["recipe_version"])
+    recipe = state.get("recipe") or recipes.get(state["recipe_version"])
     max_images = recipe["budget"]["max_images"]
     images = state.get("images", 0)
     replies, evidence, log, shown, hidden = [], [], [], [], 0
     async with tools.session() as s:
         for tc in state["messages"][-1].get("tool_calls", []):
+            args = {}
             name, t0 = tc["function"]["name"], time.monotonic()
             if name not in recipe["tools"]:
                 ok, result = False, f"unknown tool {name!r}"
@@ -208,7 +255,7 @@ async def call_tools(state: AgentState) -> dict:
                     ok, result = False, "arguments must be a JSON object"
                 else:
                     ok, result = await tools.call(s, name, {**args, "bag_id": state["bag_id"]})
-            log.append({"tool": name, "ok": ok, "ms": round((time.monotonic() - t0) * 1000), "phase": "agent"})
+            log.append({"tool": name, "ok": ok, "args":args if isinstance(args,dict) else {}, "ms": round((time.monotonic() - t0) * 1000), "phase": "agent"})
             if ok:
                 # Only what the model actually saw can be cited: images beyond the budget are not evidence.
                 not_attached = set()
@@ -226,6 +273,7 @@ async def call_tools(state: AgentState) -> dict:
             else:
                 content = f"ERROR: {result}"
             replies.append({"role": "tool", "tool_call_id": tc["id"], "content": content})
+    bind(state,evidence)
     if shown or hidden:
         note = (f"{hidden} more image(s) not attached (marked attached=false): image budget exhausted. "
                 "They are not evidence and must not be cited.") if hidden else ""
@@ -245,7 +293,9 @@ def reply_to_calls(message: dict, submit_reply: str) -> list[dict]:
 
 def finalize(state: AgentState) -> dict:
     """Validate the submission (workflow side, deterministic); allow one repair turn."""
-    recipe = recipes.get(state["recipe_version"])
+    recipe = state.get("recipe") or recipes.get(state["recipe_version"])
+    if state.get("failure"):
+        return {"status":"invalid"}
     last = state["messages"][-1]
     submit = next((c for c in last.get("tool_calls") or [] if c["function"]["name"] == SUBMIT), None)
     annotation, errors = None, ["no submit_annotation call"]
@@ -258,7 +308,7 @@ def finalize(state: AgentState) -> dict:
             errors = recipes.validate_annotation(recipe, annotation, state["duration_s"])
     if not errors:
         return {"annotation": annotation, "status": "submitted", "errors": []}
-    if state.get("repairs", 0) >= 1:
+    if state.get("repairs", 0) >= 1 or state.get("steps",0) >= state["max_steps"]:
         return {"annotation": None, "status": "invalid", "errors": errors}
     feedback = ("submit_annotation was rejected: " + "; ".join(errors[:10])
                 + ". Fix these problems and call submit_annotation again.")
@@ -272,6 +322,8 @@ def _entry(state: AgentState) -> str:
 
 
 def _after_model(state: AgentState) -> str:
+    if state.get("failure"):
+        return "finalize"
     calls = state["messages"][-1].get("tool_calls") or []
     if not calls or any(c["function"]["name"] == SUBMIT for c in calls):
         return "finalize"

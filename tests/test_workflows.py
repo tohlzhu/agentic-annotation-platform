@@ -410,3 +410,37 @@ async def test_through_gateway_mock_backend(workers, rv, monkeypatch):
              and s.context.trace_id == int(rec["trace_id"], 16)]
     assert len(chats) == 3
     llm._clients.clear()
+
+
+async def test_concurrent_submissions_wait_for_owner(workers, rv, monkeypatch):
+    model = ScriptedModel(confidence=0.3)
+    monkeypatch.setattr(llm, "chat", model)
+    tag = uuid.uuid4().hex[:6]
+    tid = f"{BAG}~owner-{tag}"
+
+    async def start(b):
+        return await workers.start_workflow(BatchWorkflow.run, _batch_input(rv, b, [tid], review_wait_s=120),
+                                            id=f"batch/{b}", task_queue=CONTROL_QUEUE)
+    first = await start(tag)
+    await _until(lambda: _planned(first))
+    handle = workers.get_workflow_handle(f"bag/{rv}/{tid}")
+    from temporalio.service import RPCError, RPCStatusCode
+    async def reviewing():
+        try:
+            return await handle.query(BagWorkflow.phase) == "review"
+        except RPCError as exc:
+            if exc.status != RPCStatusCode.NOT_FOUND:
+                raise
+    await _until(reviewing)
+    others = await asyncio.gather(*(start(f"{tag}-{n}") for n in range(9)))
+    await asyncio.gather(*(_until(lambda batch=h: _planned(batch)) for h in others))
+    await asyncio.sleep(1)
+    descriptions = await asyncio.gather(*(h.describe() for h in others))
+    assert all(d.status.name == "RUNNING" for d in descriptions)
+    calls = len(model.calls)
+    await handle.signal("review_decision", {"accept": True, "note": "reviewed"})
+    outputs = await asyncio.wait_for(asyncio.gather(*(h.result() for h in [first, *others])), 50)
+    assert len(model.calls) == calls
+    for out in outputs:
+        assert out["export"]["rows"] == 1 and out["export"]["missing"] == 0
+        assert out["export"]["counts"] == {"accepted": 1}

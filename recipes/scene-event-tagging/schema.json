@@ -23,7 +23,7 @@
             "additionalProperties": false,
             "required": ["source", "t_s"],
             "properties": {
-              "source": {"enum": ["frame", "bev", "signal"]},
+              "source": {"enum": ["frame", "bev", "signal", "trajectory"]},
               "camera": {"type": "string", "description": "frame only (required): camera name"},
               "t_s": {"type": "number", "minimum": 0, "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"},
               "end_s": {"type": "number", "minimum": 0, "description": "signal only: window end"}
@@ -64,7 +64,7 @@
               "additionalProperties": false,
               "required": ["source", "t_s"],
               "properties": {
-                "source": {"enum": ["frame", "bev", "signal"]},
+                "source": {"enum": ["frame", "bev", "signal", "trajectory"]},
                 "camera": {"type": "string", "description": "frame only (required): camera name"},
                 "t_s": {"type": "number", "minimum": 0, "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"},
                 "end_s": {"type": "number", "minimum": 0, "description": "signal only: window end"}
@@ -81,7 +81,9 @@
       "additionalProperties": false,
       "required": ["is_corner_case", "reason"],
       "properties": {
-        "is_corner_case": {"type": "boolean"},
+        "is_corner_case": {"type": ["boolean", "null"]},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "evidence": {"$ref": "#/properties/scene/properties/evidence"},
         "reason": {"type": "string", "maxLength": 300}
       }
     },

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
+import math
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 IMAGE_TOKEN_ESTIMATE = 300
@@ -75,46 +78,60 @@ class BudgetExhausted(Exception):
 
 
 class Budget:
-    """Cumulative spend in USD, persisted so a restart does not reset the cap.
-
-    Each request reserves its estimated worst-case cost before it is sent and settles to the billed cost,
-    so concurrent requests cannot together overshoot the cap.
-    """
+    """Serialize reservations on the shared state volume. Interrupted requests stay reserved."""
 
     def __init__(self, limit_usd: float | None, state_file: str | None):
         self.limit = limit_usd
         self.state_file = Path(state_file) if state_file else None
         self.spent = 0.0
-        self.reserved = 0.0
-        self._last_flush = 0.0
+        self.pending = {}
+        self.overruns = 0
+        self._read()
+
+    @property
+    def reserved(self):
+        return sum(self.pending.values())
+
+    def _read(self):
         if self.state_file and self.state_file.exists():
-            self.spent = float(json.loads(self.state_file.read_text()).get("spent_usd", 0.0))
+            state = json.loads(self.state_file.read_text())
+            self.spent = float(state["spent_usd"])
+            self.pending = state.get("pending", {})
+            self.overruns = state.get("overruns",0)
 
-    def reserve(self, usd: float) -> None:
-        if self.limit is not None and self.spent + self.reserved + usd > self.limit:
-            raise BudgetExhausted(f"model budget exhausted: spent ${self.spent:.4f} (+${self.reserved:.4f} in flight) "
-                                  f"of ${self.limit:.2f}; this request may cost up to ${usd:.4f}")
-        self.reserved += usd
-
-    def settle(self, reserved: float, usd: float) -> None:
-        """Release a reservation and record what the request actually cost (0 if it was not billed)."""
-        self.reserved = max(self.reserved - reserved, 0.0)
-        if usd:
-            self.add(usd)
-
-    def add(self, usd: float) -> None:
-        self.spent += usd
-        if self.state_file and time.monotonic() - self._last_flush > 1.0:
-            self.flush()
-
-    def flush(self) -> None:
+    @contextmanager
+    def _locked(self):
         if not self.state_file:
+            yield
             return
         self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_file.with_suffix(".tmp")
-        tmp.write_text(json.dumps({"spent_usd": self.spent, "limit_usd": self.limit}))
-        os.replace(tmp, self.state_file)
-        self._last_flush = time.monotonic()
+        with self.state_file.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self._read()
+            yield
+            tmp = self.state_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps({"spent_usd":self.spent,"pending":self.pending,
+                                       "limit_usd":self.limit,"overruns":self.overruns}))
+            os.replace(tmp,self.state_file)
+
+    def reserve(self, usd: float, request_id: str):
+        with self._locked():
+            if request_id in self.pending:
+                raise BudgetExhausted("Prior request still awaiting settlement")
+            if self.limit is not None and self.spent + self.reserved + usd > self.limit:
+                raise BudgetExhausted("Insufficient budget including pending reservations")
+            self.pending[request_id] = usd
+
+    def settle(self, request_id: str, usd: float):
+        if not math.isfinite(usd) or usd < 0:
+            raise ValueError("Invalid settlement")
+        with self._locked():
+            estimate = self.pending.pop(request_id)
+            self.overruns += int(usd > estimate + 1e-10)
+            self.spent += usd
+
+    def flush(self):
+        self._read()
 
     @property
     def remaining(self) -> float | None:
