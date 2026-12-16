@@ -35,7 +35,7 @@ class ToolError(_MCPToolError):
 
 
 @lru_cache(maxsize=1024)
-def _manifest_cached(bag_id: str) -> str:
+def _manifest_cached(bag_id: str, revision: str) -> str:
     target = index_uri(bag_id, "manifest.json")
     if not storage.exists(target):
         raise ToolError(f"unknown bag_id {bag_id!r}")
@@ -43,10 +43,18 @@ def _manifest_cached(bag_id: str) -> str:
 
 
 def manifest(bag_id: str) -> dict:
-    return json.loads(_manifest_cached(bag_id))
+    target = index_uri(bag_id, "manifest.json")
+    fs, path = storage.fs_and_path(target)
+    try:
+        info = fs.info(path)
+    except FileNotFoundError as e:
+        raise ToolError(f"unknown bag_id {bag_id!r}") from e
+    revision = info.get("etag") or (info.get("ino"), info.get("mtime"), info.get("size"))
+    return json.loads(_manifest_cached(bag_id, str(revision)))
 
 
 def load_signals(bag_id: str) -> dict[str, np.ndarray]:
+    bag_id = manifest(bag_id).get("physical_id", bag_id)
     with storage.open_uri(index_uri(bag_id, "signals.parquet")) as f:
         table = pq.read_table(f)
     return {name: table.column(name).to_numpy(zero_copy_only=False).astype(float) for name in table.column_names}
@@ -68,7 +76,7 @@ def _read_index(bag_id: str, name: str):
         return pq.read_table(f)
 
 
-def _frame_stamps(bag_id: str, m: dict, camera: str, lo_ns: int, hi_ns: int) -> tuple[list[int], dict]:
+def frame_stamps(bag_id: str, m: dict, camera: str, lo_ns: int, hi_ns: int) -> tuple[list[int], dict]:
     """Frame log times in [lo_ns, hi_ns] and their source sizes {t_ns: (w, h)} (empty for index v1)."""
     if not _has_stamp_index(m):
         return _stamps(bag_id, CAMERA_TOPIC.format(camera), lo_ns, hi_ns + 1), {}
@@ -126,6 +134,7 @@ def _local_minima(t: np.ndarray, v: np.ndarray, below: float, k: int = 3, gap_s:
 def get_bag_overview(bag_id: str) -> dict:
     """Bag duration, sensors, signal summary and candidate moments worth looking at."""
     m = manifest(bag_id)
+    bag_id = m.get("physical_id", bag_id)
     sig = load_signals(bag_id)
     t = sig["t_s"]
     candidates: dict[str, list] = {}
@@ -141,12 +150,12 @@ def get_bag_overview(bag_id: str) -> dict:
             candidates["max_yaw_rate"] = [{"t_s": _r(t[i]), "value": _r(sig["yaw_rate_dps"][i])}]
     return {
         "bag_id": bag_id,
-        "duration_s": m["duration_s"],
+        "duration_s": m["duration_s"], "checksum":m.get("checksum"),
         "cameras": m["cameras"],
         "camera_window_s": m["camera_window_s"],
         "has_lidar": m["has_lidar"],
         "signals": m["signals"],
-        "stats": m["stats"],
+        "stats": m["stats"], "quality":m.get("quality",{}),
         "candidates": candidates,
         "source": {k: m["source"].get(k) for k in ("dataset", "license") if k in m["source"]},
     }
@@ -166,6 +175,7 @@ def get_frames(bag_id: str, camera: str, start_s: float | None = None, end_s: fl
                max_frames: int = 4, max_side: int = 800) -> dict:
     """Up to max_frames camera frames evenly spread over [start_s, end_s]."""
     m = manifest(bag_id)
+    bag_id = m.get("physical_id", bag_id)
     if camera not in m["cameras"]:
         raise ToolError(f"camera {camera!r} not in bag; available: {m['cameras']}")
     max_frames = max(1, min(int(max_frames), MAX_FRAMES))
@@ -176,7 +186,7 @@ def get_frames(bag_id: str, camera: str, start_s: float | None = None, end_s: fl
         raise ToolError(f"no camera frames in [{lo}, {hi}] s; cameras cover [{cw[0]}, {cw[1]}] s")
 
     t0, topic = m["start_ns"], CAMERA_TOPIC.format(camera)
-    stamps, sizes = _frame_stamps(bag_id, m, camera, t0 + int(lo * 1e9), t0 + int(hi * 1e9))
+    stamps, sizes = frame_stamps(bag_id, m, camera, t0 + int(lo * 1e9), t0 + int(hi * 1e9))
     if not stamps:
         raise ToolError(f"no frames for camera {camera!r} in [{lo}, {hi}] s")
     targets = np.linspace(stamps[0], stamps[-1], max_frames) if len(stamps) > max_frames else stamps
@@ -189,11 +199,21 @@ def get_frames(bag_id: str, camera: str, start_s: float | None = None, end_s: fl
     missing = {t for t in chosen if not storage.exists(target_of(t))}
     if missing:
         with storage.open_uri(bag_uri(bag_id)) as f:
-            for _s, _c, msg in reader(f).iter_messages(topics=[topic], starting_at=min(missing),
-                                                       ending_before=max(missing) + 1, log_time_order=True):
-                if msg.log_time in missing:
-                    rendered[msg.log_time] = jpeg_thumbnail(CompressedImage.FromString(msg.data).data, max_side)
-                    storage.write_bytes(target_of(msg.log_time), rendered[msg.log_time])
+            stream = reader(f)
+            summary = stream.get_summary()
+            # Use separate seeks for remote chunks instead of reading the entire first-to-last span.
+            chunks = summary.chunk_indexes if summary else []
+            groups = {}
+            for stamp in sorted(missing):
+                part = next((i for i,c in enumerate(chunks)
+                             if c.message_start_time <= stamp <= c.message_end_time), -1)
+                groups.setdefault(part, []).append(stamp)
+            for stamps_in_chunk in groups.values():
+                for _s, _c, msg in stream.iter_messages(topics=[topic], starting_at=stamps_in_chunk[0],
+                                                       ending_before=stamps_in_chunk[-1]+1, log_time_order=True):
+                    if msg.log_time in missing:
+                        rendered[msg.log_time] = jpeg_thumbnail(CompressedImage.FromString(msg.data).data, max_side)
+                        storage.write_bytes(target_of(msg.log_time), rendered[msg.log_time])
     frames = []
     for t in chosen:
         if t in sizes:
@@ -236,6 +256,7 @@ def _render_bev(pts: np.ndarray, range_m: float, px: int = 800) -> bytes:
 def get_lidar_bev(bag_id: str, t_s: float, range_m: float = 40.0) -> dict:
     """Bird's-eye-view rendering of LiDAR points merged within +-0.1 s of the nearest sweep to t_s."""
     m = manifest(bag_id)
+    bag_id = m.get("physical_id", bag_id)
     if not m["has_lidar"]:
         raise ToolError("this bag has no LiDAR; use camera frames and vehicle signals instead")
     range_m = float(max(10.0, min(float(range_m), 80.0)))
@@ -272,6 +293,7 @@ def get_vehicle_signals(bag_id: str, signals: list[str] | None = None, start_s: 
                         end_s: float | None = None, max_points: int = 40) -> dict:
     """Downsampled vehicle signals in a window plus min/max/mean and when extrema occur."""
     m = manifest(bag_id)
+    bag_id = m.get("physical_id", bag_id)
     allowed = [s for s in (*STATE_FIELDS, "x_m", "y_m") if s in m["signals"]]
     names = list(signals or [s for s in STATE_FIELDS if s in allowed])
     bad = [s for s in names if s not in allowed]
@@ -295,7 +317,10 @@ def get_vehicle_signals(bag_id: str, signals: list[str] | None = None, start_s: 
         i, j = int(np.nanargmin(v)), int(np.nanargmax(v))
         stats[s] = {"min": _r(v[i], 3), "t_min": _r(t[i]), "max": _r(v[j], 3), "t_max": _r(t[j]),
                     "mean": _r(np.nanmean(v), 3)}
-    return {"kind": "signal", "window_s": [lo, hi], "t_s": [_r(x) for x in t[idx]], "series": series, "stats": stats}
+    quality = {name: sig["quality_"+name][sel][idx].astype(int).tolist()
+               for name in names if "quality_"+name in sig}
+    return {"kind": "signal", "window_s": [lo, hi], "t_s": [_r(x,3) for x in t[idx]], "series": series,
+            "stats": stats, "quality":quality}
 
 
 def get_ego_trajectory(bag_id: str, start_s: float | None = None, end_s: float | None = None,
@@ -305,6 +330,7 @@ def get_ego_trajectory(bag_id: str, start_s: float | None = None, end_s: float |
     heading_change_deg accumulates the turning along the path (+ left), so a U-turn reads about 180.
     """
     m = manifest(bag_id)
+    bag_id = m.get("physical_id", bag_id)
     if "x_m" not in m["signals"]:
         raise ToolError("this bag has no GNSS track")
     lo, hi = _window(m, start_s, end_s)

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import signal
 import sys
@@ -21,7 +22,7 @@ from temporalio.client import Client
 from temporalio.langgraph import LangGraphPlugin
 from temporalio.worker import Worker
 
-from aap import recipes, telemetry
+from aap import recipes, results, telemetry
 from aap.activities import EVAL_ACTIVITIES, IO_ACTIVITIES
 from aap.agent.graph import GRAPH_NAME, build_graph
 from aap.workflows import (
@@ -54,12 +55,22 @@ def make_workers(client: Client, queues: list[str], max_activities: int) -> list
     return workers
 
 
+async def _repair():
+    while True:
+        try:
+            await results.drain_pending()
+        except Exception:
+            logging.getLogger(__name__).exception("Result mirror reconciliation failed")
+        await asyncio.sleep(10)
+
+
 async def run(queues: list[str], max_activities: int) -> int:
     loaded = recipes.load_all()
     print(f"recipes loaded: {sorted(loaded)}; queues: {queues}", flush=True)
     client = await Client.connect(os.environ.get("TEMPORAL_ADDRESS", "localhost:7233"),
                                   namespace=os.environ.get("TEMPORAL_NAMESPACE", "default"))
     workers = make_workers(client, queues, max_activities)
+    repair = asyncio.create_task(_repair()) if IO_QUEUE in queues and os.getenv("AAP_PG_DSN") else None
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):
@@ -73,6 +84,9 @@ async def run(queues: list[str], max_activities: int) -> int:
     # Graceful: stop polling, let in-flight activities finish (Spot eviction gives ~30 s).
     await asyncio.gather(*(w.shutdown() for w, t in zip(workers, tasks) if not t.done()), return_exceptions=True)
     await asyncio.gather(*tasks, return_exceptions=True)
+    if repair:
+        repair.cancel()
+        await asyncio.gather(repair,return_exceptions=True)
     stopped.cancel()
     return 1 if crashed else 0
 

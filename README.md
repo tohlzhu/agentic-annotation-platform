@@ -1,6 +1,8 @@
 # Agentic Data Processing & Annotation Platform
 
-面向自动驾驶数据产线的开源智能体标注平台（PoC）。
+面向自动驾驶数据产线的开源智能体标注平台（试点版）。
+
+**第一次使用？** 从[产品使用手册](docs/user-guide.md)开始。跟着截图在本机启动工作台，查看 5 个合成驾驶片段，完成 2 项人工复核，发布并取回 4 条训练标注。默认演示无需 Docker、GPU 或云账号。
 
 每个 bag 内运行一个有预算上限的多模态 agent：
 
@@ -19,6 +21,8 @@
 
 | 文档 | 内容 |
 |---|---|
+| [产品使用手册](docs/user-guide.md) | 本地安装、图解 Demo、自动验收、故障排查和回收 |
+| [试点操作手册](docs/pilot.md) | 候选数据、项目角色、业务 API、Airflow 与 Spark 集成、质量评测和升级 |
 | [docs/design.md](docs/design.md) | 需求理解、开源选型结论、架构、关键组件设计、PoC 实验计划、参考来源 |
 | [docs/poc-report.md](docs/poc-report.md) | PoC 实验结果（两轮 E1–E6，聚合指标）与实施中的发现 |
 | [deploy/README.md](deploy/README.md) | 部署手册：Azure 资源、集群组件、模型网关的三种接法、数据准备、IDC 差异 |
@@ -68,6 +72,17 @@ deploy/                                    Helm values、Kubernetes 清单、网
 tests/                                     单元与工作流测试（Temporal 测试环境 + mock 网关）
 ```
 
+## 浏览器演示
+
+安装 Python 3.12、uv 和 Temporal CLI 后，在仓库根目录运行以下命令。
+
+```bash
+uv sync --frozen --python 3.12
+uv run --frozen aap demo --root data/first-run --port 8090
+```
+
+访问 [本机标注工作台](http://127.0.0.1:8090)，按[创建任务与复核步骤](docs/user-guide.md#create)体验 `driving.jsonl`。也可以在另一个终端运行 `uv run --frozen python examples/demo_cycle.py --budget-pause`，自动验证重复提交、预算恢复、复核、失败重试、交付、反馈和回收。按 Ctrl+C 停止服务。
+
 ## 本地快速开始（mock 模型，无云依赖）
 
 需要 Python 3.12、[uv](https://docs.astral.sh/uv/)、Docker 和 [Temporal CLI](https://docs.temporal.io/cli)。
@@ -93,10 +108,11 @@ uv run aap worker &
 # 数据：comma2k19 的 3 个片段（按 HTTP Range 读取公开 zip），然后提交批次
 uv run aap prep --name demo --comma-chunk 1 --comma-limit 3
 uv run aap submit --batch-id demo --manifest manifests/demo.txt --recipe recipes/scene-event-tagging --wait
-uv run aap report --batch-id demo --recipe-version <submit 输出中的 recipe_version>
+# 将 submit 输出中的 recipe_version 赋给 RECIPE_VERSION
+uv run aap report --batch-id demo --recipe-version "$RECIPE_VERSION"
 
 # 事后复核：逐个接受或拒绝 needs_review 的任务，再重导出批次
-uv run aap review --task-id <task_id> --recipe-version <recipe_version> --accept
+uv run aap review --task-id "$TASK_ID" --recipe-version "$RECIPE_VERSION" --revision 1 --accept --note "证据已核实"
 uv run aap export --batch-id demo --recipe-version <recipe_version>
 ```
 

@@ -9,12 +9,14 @@ to the Temporal activity retry policy; client errors that a retry can't fix are 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import os
 import weakref
 
 import openai
 from opentelemetry import propagate
+from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 log = logging.getLogger(__name__)
@@ -41,18 +43,30 @@ def client() -> openai.AsyncOpenAI:
 def add_usage(total: dict | None, usage: dict) -> dict:
     out = dict(total or {})
     for k, v in usage.items():
-        out[k] = out.get(k, 0) + v
+        if not k.startswith("_"):
+            out[k] = out.get(k, 0) + v
     return out
 
 
 async def chat(alias: str, messages: list[dict], run_id: str, **kwargs) -> tuple[dict, dict]:
     """One chat completion; returns (assistant message as a plain dict, usage counters)."""
     headers = {"x-aap-run-id": run_id}
+    if activity.in_activity():
+        call = f"{run_id}/{activity.info().activity_id}"
+        headers["x-aap-call"] = hashlib.sha256(call.encode()).hexdigest()
+    for field in ("batch","limit","model"):
+        value = kwargs.pop("aap_"+field,None)
+        if value is not None:
+            headers["x-aap-"+field] = str(value)
     propagate.inject(headers)
     try:
         resp = await client().chat.completions.create(model=alias, messages=messages, extra_headers=headers,
                                                       **kwargs)
+    except (openai.APITimeoutError,openai.APIConnectionError) as e:
+        raise ApplicationError("Verify request status before replay",type="UsageUnknown",non_retryable=True) from e
     except openai.APIStatusError as e:
+        if e.status_code in (409,504):
+            raise ApplicationError("Upstream settlement required",type="UsageUnknown",non_retryable=True) from e
         if e.status_code == 402:
             raise ApplicationError(f"model budget exhausted: {e.message}", type="BudgetExhausted",
                                    non_retryable=True) from e
@@ -70,9 +84,12 @@ async def chat(alias: str, messages: list[dict], run_id: str, **kwargs) -> tuple
                              for tc in m.tool_calls]
     u = resp.usage
     if u is None:
-        log.warning("model gateway returned no usage for %s (run %s); counted as 0 tokens", alias, run_id)
+        log.warning("model gateway returned no usage for %s (run %s); settlement pending", alias, run_id)
     details = getattr(u, "prompt_tokens_details", None)
     usage = {"calls": 1, "prompt_tokens": getattr(u, "prompt_tokens", 0) or 0,
              "completion_tokens": getattr(u, "completion_tokens", 0) or 0,
              "cached_tokens": (getattr(details, "cached_tokens", 0) or 0) if details else 0}
+    usage["_details"] = {**(getattr(resp,"aap_meter",None) or {}), "provider_id":resp.id}
+    if not u or u.prompt_tokens is None or u.completion_tokens is None:
+        usage["unknown"] = 1
     return msg, usage

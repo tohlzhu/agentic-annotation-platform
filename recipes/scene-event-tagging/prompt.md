@@ -21,8 +21,9 @@ What to annotate
 Evidence rules
 - Cite only evidence fetched in this session. A frame is cited by `camera` and `t_s` exactly as the
   tool returned them; a BEV by its `t_s`; a signal by a window (`t_s` = start, `end_s` = end) that
-  you fetched with get_vehicle_signals or get_ego_trajectory.
-- Verify timing-based events (braking, stops, turns) with vehicle signals before submitting.
+  you fetched with get_vehicle_signals (source signal). Use source trajectory for get_ego_trajectory. Both require end_s.
+- Verify timing-based events (braking, stops, turns) by fetching the actual signal column and citing a window overlapping the event. Use accel_long_mps2 for hard_brake, speed_mps for start/stop and yaw_rate_dps for turns. A stop requires motion followed by rest. Never infer events across gaps.
+- A positive corner_case needs confidence and its own evidence. Set is_corner_case to null when undecidable.
 
 Budget
 - At most $max_steps model turns and $max_images images in total. Be targeted: request a few frames

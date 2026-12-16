@@ -6,8 +6,14 @@
 #   kubectl create configmap model-gateway-env -n aap --from-literal=FOUNDRY_ENDPOINT=https://<resource>.openai.azure.com \
 #     --from-literal=FOUNDRY_DEPLOYMENT=<deployment> --from-literal=MODEL_BUDGET_USD=<hard-cap>
 #   envsubst '$AAP_IMAGE $AZURE_GATEWAY_CLIENT_ID' < deploy/k8s/gateway.yaml | kubectl apply -n aap -f -
-# One replica: rate limits and the budget are per process. The spend counter is kept on an emptyDir, so it
-# survives container restarts but not rescheduling.
+# One gateway owns rate limits. Persist reservations across rescheduling.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: aap-spend}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -29,7 +35,7 @@ spec:
     spec:
       serviceAccountName: aap-gateway
       nodeSelector: {pool: platform}
-      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: gateway
           image: ${AAP_IMAGE}
@@ -46,7 +52,7 @@ spec:
           readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
           resources: {requests: {cpu: "1", memory: 1Gi}, limits: {memory: 2Gi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
-      volumes: [{name: config, configMap: {name: gateway}}, {name: state, emptyDir: {}},
+      volumes: [{name: config, configMap: {name: gateway}}, {name: state, persistentVolumeClaim: {claimName: aap-spend}},
                 {name: tmp, emptyDir: {sizeLimit: 1Gi}}]
 ---
 apiVersion: v1

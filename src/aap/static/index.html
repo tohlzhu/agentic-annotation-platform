@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AAP · 标注工作台</title>
+<link rel="stylesheet" href="/static/app.css">
+<script defer src="/static/app.js"></script>
+</head>
+<body>
+<header><div class="wrap">
+  <a class="brand" href="/"><svg width="34" height="34" viewBox="0 0 36 36" aria-hidden="true"><rect width="36" height="36" rx="10" fill="#4fe4bf"/><path d="M7 27 15 8m14 19L21 8M18 25v-5m0-4v-4" stroke="#112b37" stroke-width="3.5" fill="none"/></svg>AAP</a>
+  <span class="division"></span><strong>标注工作台</strong><div class="grow"></div>
+  <span id="connection"></span><span id="project"></span>
+</div></header>
+<main class="wrap">
+  <div class="heading"><div><p class="eyebrow">ANNOTATION PLATFORM</p><h1>标注任务</h1></div>
+  <button class="primary" id="new"><b>＋</b> 新建批次</button></div>
+  <div class="columns">
+    <aside><div class="row"><h3>批次列表</h3><small id="total"></small></div>
+      <input type="search" id="search" placeholder="搜索批次" aria-label="搜索批次"><div id="list"></div>
+    </aside>
+    <section id="detail" aria-live="polite"><p class="muted">正在读取批次…</p></section>
+  </div>
+</main>
+<dialog id="create"><form id="submit">
+  <div class="row"><h2>新建标注批次</h2><button type="button" class="icon" data-close aria-label="关闭">×</button></div>
+  <p id="mode" class="sub"></p>
+  <div class="grid">
+    <label>批次名称<input id="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9_.+\-]{0,95}"></label>
+    <label>数据快照<select id="dataset"></select></label>
+    <label class="wide">标注配方<select id="recipe"></select></label>
+    <div class="wide"><h4>候选片段</h4><div id="clips"></div></div>
+    <label>每个分片并发数<input id="concurrency" type="number" min="1" max="64" value="4" required></label>
+    <label>批次预算（美元）<input id="budget" type="number" min="0.0001" step="0.0001" max="300" value="1" required></label>
+    <label>工作流等待复核（秒）<input id="wait" type="number" min="0" max="3600" value="0" required></label>
+    <label>交付策略<select id="policy"><option value="manual">人工确认后发布</option><option value="automatic">全部对账通过后自动发布</option></select></label>
+  </div>
+  <label id="faultLabel"><input type="checkbox" id="fault"> 演示最后一个片段的索引读取失败</label>
+  <div id="preview" class="notice">预检将核对数据、传感器、模型和预算。</div>
+  <div class="actions"><button type="button" id="check">运行预检</button><button class="primary" id="go" disabled>提交任务</button></div>
+</form></dialog>
+<dialog id="review" class="large"><div id="inspect"></div></dialog>
+<dialog id="confirm"><form id="approve"><div class="row"><h2 id="verb"></h2><button type="button" class="icon" data-close>×</button></div>
+<p id="message"></p><div id="fields"></div><div class="actions"><button type="button" data-close>返回</button><button class="primary">确认</button></div></form></dialog>
+<div id="toast" role="status" hidden></div>
+</body></html>

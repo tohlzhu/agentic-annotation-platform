@@ -10,6 +10,7 @@ re-submitted as is. The list of prepared bag ids is written to manifests/<name>.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -45,9 +46,9 @@ def prepare(item: dict, force: bool = False) -> dict:
         return {"bag_id": bag_id, "status": "skipped"}
     t0 = time.time()
     try:
-        if force:
-            # The old index goes first (its manifest marks the bag as prepared, even if this conversion
-            # fails); cached frames / BEV renders belong to the previous conversion.
+        pointer = index_uri(bag_id, "manifest.json")
+        if force and storage.exists(pointer) and not json.loads(storage.read_bytes(pointer)).get("index_version"):
+            # Only invalidate incomplete legacy indices. Published revisions are immutable.
             for target in (index_uri(bag_id, "manifest.json"), storage.uri("index", bag_id), derived_uri(bag_id)):
                 if storage.exists(target):
                     fs, path = storage.fs_and_path(target)
@@ -61,10 +62,19 @@ def prepare(item: dict, force: bool = False) -> dict:
                     seg_dir = comma2k19.fetch_segment(item["source"], tmp)
                     comma2k19.convert_segment(seg_dir, out, item["source"])
             size = os.path.getsize(local)
-            with open(local, "rb") as src, storage.open_uri(bag_uri(bag_id), "wb") as dst:
-                shutil.copyfileobj(src, dst, 8 * 2**20)
-        convert_s = time.time() - t0
-        manifest = build_index(bag_id)
+            with open(local, "rb") as src:
+                checksum = hashlib.file_digest(src, "sha256").hexdigest()
+            physical = "src-" + checksum
+            existing = index_uri(physical,"manifest.json")
+            if storage.exists(existing):
+                manifest = json.loads(storage.read_bytes(existing))
+                convert_s = time.time() - t0
+            else:
+                with open(local, "rb") as src, storage.open_uri(bag_uri(physical), "wb") as dst:
+                    shutil.copyfileobj(src, dst, 8 * 2**20)
+                convert_s = time.time() - t0
+                manifest = build_index(physical, local_path=local, checksum=checksum)
+            storage.write_bytes(pointer, json.dumps({**manifest,"bag_id":bag_id,"physical_id":physical}).encode())
     except Exception as e:  # noqa: BLE001 - reported per item and counted as a failure below
         return {"bag_id": bag_id, "status": "failed", "error": f"{type(e).__name__}: {e}"}
     return {"bag_id": bag_id, "status": "done", "bytes": size, "convert_s": round(convert_s, 1),
@@ -98,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--comma-limit", type=int, default=10)
     p.add_argument("--comma-offset", type=int, default=0)
     p.add_argument("--force", action="store_true")
+    p.add_argument("--retry-failed",action="store_true",help="Retry only entries listed by the last failed run")
     p.add_argument("--ray", action="store_true", help="run on Ray Data instead of a local process pool")
     p.add_argument("--workers", type=int, default=4)
     args = p.parse_args(argv)
@@ -107,17 +118,27 @@ def main(argv: list[str] | None = None) -> int:
         items += a2d2_items(args.a2d2_root)
     if args.comma_chunk is not None:
         items += comma_items(args.comma_chunk, args.comma_limit, args.comma_offset)
+    if args.retry_failed:
+        failed=set(storage.read_lines(storage.uri("manifests",f"{args.name}.failed.txt")))
+        items=[it for it in items if bag_id_of(it) in failed]
+        if failed!={bag_id_of(it) for it in items}:
+            p.error("Provide the original sources for all failed bags")
+        args.force=True
     if not items:
         p.error("nothing to do: pass --a2d2-root and/or --comma-chunk")
 
     t0 = time.time()
     results = (run_ray if args.ray else run_local)(items, args.force, args.workers)
     ok = sorted(r["bag_id"] for r in results if r["status"] != "failed")
+    if args.retry_failed and ok and storage.exists(storage.uri("manifests",f"{args.name}.txt")):
+        ok=sorted(set(ok).union(storage.read_lines(storage.uri("manifests",f"{args.name}.txt"))))
     if ok:   # an all-failed run keeps the previous manifest
         storage.write_bytes(storage.uri("manifests", f"{args.name}.txt"), ("\n".join(ok) + "\n").encode())
     for r in results:
         if r["status"] == "failed":
             print(json.dumps(r), file=sys.stderr)
+    failed = [r["bag_id"] for r in results if r["status"] == "failed"]
+    storage.write_bytes(storage.uri("manifests", f"{args.name}.failed.txt"), "".join(f"{x}\n" for x in failed).encode())
     counts = {s: sum(r["status"] == s for r in results) for s in ("done", "skipped", "failed")}
     done = [r for r in results if r["status"] == "done"]
     print(json.dumps({"items": len(items), **counts, "wall_s": round(time.time() - t0, 1),

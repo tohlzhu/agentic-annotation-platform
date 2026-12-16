@@ -1,0 +1,330 @@
+{
+  "type": "object",
+  "properties": {
+    "taxonomy": {
+      "type": "string",
+      "const": "road-1"
+    },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "enum": [
+              "glare",
+              "work_zone",
+              "occlusion",
+              "dense_traffic",
+              "poor_visibility",
+              "other",
+              "normal"
+            ]
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "present",
+              "absent",
+              "unknown",
+              "proposed"
+            ]
+          },
+          "risk": {
+            "type": "string",
+            "enum": [
+              "low",
+              "medium",
+              "high",
+              "unknown"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source",
+                "t_s"
+              ],
+              "properties": {
+                "source": {
+                  "enum": [
+                    "frame",
+                    "bev",
+                    "signal",
+                    "trajectory"
+                  ]
+                },
+                "camera": {
+                  "type": "string",
+                  "description": "frame only (required): camera name"
+                },
+                "t_s": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"
+                },
+                "end_s": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "signal only: window end"
+                }
+              },
+              "if": {
+                "properties": {
+                  "source": {
+                    "const": "frame"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "camera"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "label",
+          "state",
+          "risk",
+          "reason",
+          "confidence",
+          "evidence"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 12
+    },
+    "intents": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "actor_id": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "intent": {
+            "type": "string",
+            "enum": [
+              "cut_in",
+              "keep_lane",
+              "yield",
+              "turn",
+              "abstain"
+            ]
+          },
+          "alternatives": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 240
+            },
+            "minItems": 0,
+            "maxItems": 12
+          },
+          "contradictions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "maxLength": 240
+            },
+            "minItems": 0,
+            "maxItems": 12
+          },
+          "confidence": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1
+          },
+          "evidence": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source",
+                "t_s"
+              ],
+              "properties": {
+                "source": {
+                  "enum": [
+                    "frame",
+                    "bev",
+                    "signal",
+                    "trajectory"
+                  ]
+                },
+                "camera": {
+                  "type": "string",
+                  "description": "frame only (required): camera name"
+                },
+                "t_s": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"
+                },
+                "end_s": {
+                  "type": "number",
+                  "minimum": 0,
+                  "description": "signal only: window end"
+                }
+              },
+              "if": {
+                "properties": {
+                  "source": {
+                    "const": "frame"
+                  }
+                }
+              },
+              "then": {
+                "required": [
+                  "camera"
+                ]
+              }
+            }
+          }
+        },
+        "required": [
+          "actor_id",
+          "intent",
+          "alternatives",
+          "contradictions",
+          "confidence",
+          "evidence"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "maxItems": 12
+    },
+    "diagnosis": {
+      "type": [
+        "object",
+        "null"
+      ],
+      "properties": {
+        "phenomenon": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "hypothesis": {
+          "type": "string",
+          "maxLength": 240
+        },
+        "counterevidence": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "minItems": 0,
+          "maxItems": 12
+        },
+        "open_questions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 240
+          },
+          "minItems": 0,
+          "maxItems": 12
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source",
+              "t_s"
+            ],
+            "properties": {
+              "source": {
+                "enum": [
+                  "frame",
+                  "bev",
+                  "signal",
+                  "trajectory"
+                ]
+              },
+              "camera": {
+                "type": "string",
+                "description": "frame only (required): camera name"
+              },
+              "t_s": {
+                "type": "number",
+                "minimum": 0,
+                "description": "frame/bev: t_s exactly as returned by the tool; signal: window start"
+              },
+              "end_s": {
+                "type": "number",
+                "minimum": 0,
+                "description": "signal only: window end"
+              }
+            },
+            "if": {
+              "properties": {
+                "source": {
+                  "const": "frame"
+                }
+              }
+            },
+            "then": {
+              "required": [
+                "camera"
+              ]
+            }
+          }
+        }
+      },
+      "required": [
+        "phenomenon",
+        "hypothesis",
+        "counterevidence",
+        "open_questions",
+        "confidence",
+        "evidence"
+      ],
+      "additionalProperties": false
+    },
+    "summary": {
+      "type": "string",
+      "maxLength": 240
+    }
+  },
+  "required": [
+    "taxonomy",
+    "tags",
+    "intents",
+    "diagnosis",
+    "summary"
+  ],
+  "additionalProperties": false
+}
