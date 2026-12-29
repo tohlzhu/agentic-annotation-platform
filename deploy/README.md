@@ -1,14 +1,14 @@
 # 部署手册
 
-如果只想在本机体验标注工作台，请先按[产品使用手册](../docs/user-guide.md)启动离线 Demo，无需创建云资源。
+如果只想在本机体验标注工作台，请先按[产品使用手册](../docs/user-guide.md)启动 Demo，无需创建云资源。
 
 本手册对应 [docs/design.md](../docs/design.md) §4.5–4.6，按 Azure PoC 环境实际执行过的顺序整理。IDC 侧差异见文末。所有名称都是占位符，按自己的环境替换。
 
 ## 试点版部署差异
 
-先阅读[试点操作手册](../docs/pilot.md)。共享运行按项目隔离 Temporal namespace、账本、网关、数据根目录和目录库。API 通过受信任的同源身份代理传递用户身份。独立部署 Web 进程使用 `aap web --host 0.0.0.0`，只在内网代理后提供服务。演示入口 `aap demo` 仅供本机使用。
+先阅读[试点操作手册](../docs/pilot.md)。共享运行按项目隔离 Temporal namespace、账本、数据根目录和目录库。API 通过受信任的同源身份代理传递用户身份。独立部署 Web 进程使用 `aap web --host 0.0.0.0`，只在内网代理后提供服务。演示入口 `aap demo` 仅供本机使用。
 
-[k8s/gateway.yaml](k8s/gateway.yaml) 使用单副本、Recreate 更新和 1 GiB RWO 卷 `aap-spend` 保存预算、待核对预留和逐次计量。需要支持文件锁与原子重命名的存储类。部署前确认保留、容量和备份策略。原 PoC 中的隧道和无持久卷网关不能提供同等重启保障。请核实网关别名、单价和实际区域，设置全局限额。回滚时保留卷及兼容配方，切勿通过重建卷恢复额度。
+模型统一经 LiteLLM 调用（§5.1）。批次预算和调用日志保存在 `AAP_DATA_ROOT` 下，不需要额外的持久卷。从带自建网关的旧版升级时，先等在途批次结束，再替换全部 worker：新的任务工作流不能续跑旧代码启动的任务。
 
 ## 0. 组件与版本
 
@@ -19,8 +19,7 @@
 | Temporal | chart 1.8.0（server 1.32.2，UI 2.56.1） | [helm/temporal-values.yaml](helm/temporal-values.yaml) |
 | KubeRay | operator 1.8.0，Ray 2.60.1 | [helm/kuberay-values.yaml](helm/kuberay-values.yaml) |
 | 平台进程 | 本仓库镜像（[Dockerfile](../Dockerfile)） | [k8s/aap.yaml](k8s/aap.yaml) |
-| 隧道（仅回退方案） | chisel 1.12.0 | [k8s/tunnel.yaml](k8s/tunnel.yaml) |
-| LiteLLM（可选） | 1.112.1 | [gateway/litellm.yaml](gateway/litellm.yaml) |
+| LiteLLM | 由使用方提供，本仓库不部署 | §5.1 |
 
 ## 1. 变量
 
@@ -42,10 +41,16 @@ az storage account create -g $RG -n $ST -l $LOC --sku Standard_LRS --kind Storag
 for id in reader writer; do az identity create -g $RG -n $UAMI-$id -l $LOC --tags $TAGS --subscription $AZ_SUB; done
 
 ST_ID=$(az storage account show -g $RG -n $ST --subscription $AZ_SUB --query id -o tsv)
-for pair in "reader:Storage Blob Data Reader" "writer:Storage Blob Data Contributor"; do
-  az role assignment create --assignee-object-id "$(az identity show -g $RG -n $UAMI-${pair%%:*} --subscription $AZ_SUB --query principalId -o tsv)" \
-    --assignee-principal-type ServicePrincipal --role "${pair#*:}" --scope $ST_ID --subscription $AZ_SUB
-done
+principal() { az identity show -g $RG -n $UAMI-$1 --subscription $AZ_SUB --query principalId -o tsv; }
+az role assignment create --assignee-object-id "$(principal writer)" --assignee-principal-type ServicePrincipal \
+  --role "Storage Blob Data Contributor" --scope $ST_ID --subscription $AZ_SUB
+# reader 可读全部对象，只能写 calls/（模型调用日志）
+set +H   # 交互式 bash 会把下面的 ! 当作历史展开
+B=Microsoft.Storage/storageAccounts/blobServices/containers/blobs
+CALLS_ONLY="((!(ActionMatches{'$B/write'}) AND !(ActionMatches{'$B/add/action'}) AND !(ActionMatches{'$B/delete'}) \
+  AND !(ActionMatches{'$B/move/action'})) OR (@Resource[$B:path] StringLike 'calls/*'))"
+az role assignment create --assignee-object-id "$(principal reader)" --assignee-principal-type ServicePrincipal \
+  --role "Storage Blob Data Contributor" --scope $ST_ID --subscription $AZ_SUB --condition-version 2.0 --condition "$CALLS_ONLY"
 
 # AKS：OIDC issuer + Workload Identity；API server 只允许运维机出口 IP
 az aks create -g $RG -n $AKS -l $LOC --subscription $AZ_SUB --tier free \
@@ -67,7 +72,7 @@ for pair in reader:aap-agent reader:aap-eval writer:aap-tools writer:aap-io writ
 done
 ```
 
-**权限拆分。** 每个组件有自己的 ServiceAccount。agent、eval worker 用只读身份（读帧、BEV 图和信号）；tools、io worker 和数据准备用读写身份；control worker 只连 Temporal，不绑定身份。PostgreSQL 凭据只注入 io worker。写权限目前覆盖整个容器；要按目录收紧（tools 只写 `derived/`，io 只写 `results/`、`manifests/`、`lake/`），可以在角色分配上加 ABAC 路径条件，或把这些目录拆到不同容器。第二轮 PoC 在集群上核对过这套拆分：agent、eval 写存储返回 403，tools 能写 `derived/`，io 能写 `results/`；control Pod 不挂载 ServiceAccount token，也没有 Workload Identity 环境变量。
+**权限拆分。** 每个组件有自己的 ServiceAccount。agent、eval worker 用 reader 身份：读帧、BEV 图和信号，只能写 `calls/`（模型调用日志，worker 被杀后据此不重复付费）；tools、io worker 和数据准备用读写身份；control worker 只连 Temporal，不绑定身份。PostgreSQL 凭据只注入 io worker。写权限目前覆盖整个容器；要按目录收紧（tools 只写 `derived/`，io 只写 `results/`、`manifests/`、`lake/`、`calls/` 和复核时补取的 `derived/`），可以在角色分配上加 ABAC 路径条件，或把这些目录拆到不同容器。第二轮 PoC 在集群上核对过当时的拆分（agent、eval 完全只读；`calls/` 的写权限条件是之后加的，尚未在 Azure 上验证）：agent、eval 写存储返回 403，tools 能写 `derived/`，io 能写 `results/`；control Pod 不挂载 ServiceAccount token，也没有 Workload Identity 环境变量。
 
 **节点身份。** 不用 Workload Identity 的 Pod（如 control worker）仍能经 IMDS（`169.254.169.254`）取得节点 kubelet 身份的 token，PoC 中实测如此。该身份默认只有 ACR 拉取权限，PoC 中用它访问存储被拒绝（`AuthorizationPermissionMismatch`）。但给 kubelet 身份加的任何角色都对节点上的全部 Pod 生效，所以不要给它授予数据面权限。生产可以评估 AKS 的 [IMDS 访问限制](https://learn.microsoft.com/azure/aks/imds-restriction)（`--enable-imds-restriction`）。该功能处于预览阶段，与部分插件不兼容，PoC 未启用。
 
@@ -130,51 +135,41 @@ envsubst '$AZURE_READER_CLIENT_ID $AZURE_WRITER_CLIENT_ID' < deploy/k8s/servicea
 export AAP_IMAGE=$ACR.azurecr.io/aap:<tag>
 export AAP_DATA_ROOT=abfss://aap@$ST.dfs.core.windows.net
 export AZURE_STORAGE_ACCOUNT_NAME=$ST
-kubectl create configmap gateway-mock -n aap --from-file=gateway.yaml=deploy/gateway/gateway-mock.yaml
-envsubst '$AAP_IMAGE $AAP_DATA_ROOT $AZURE_STORAGE_ACCOUNT_NAME' < deploy/k8s/aap.yaml | kubectl apply -n aap -f -
+export LITELLM_BASE_URL=http://<litellm-service>:4000/v1
+read -rsp "LiteLLM key: " LITELLM_API_KEY
+printf '%s' "$LITELLM_API_KEY" | kubectl create secret generic litellm-key -n aap --from-file=api-key=/dev/stdin
+envsubst '$AAP_IMAGE $AAP_DATA_ROOT $AZURE_STORAGE_ACCOUNT_NAME $LITELLM_BASE_URL' < deploy/k8s/aap.yaml | kubectl apply -n aap -f -
 kubectl apply -n aap -f deploy/k8s/networkpolicy.yaml
 ```
 
-[k8s/aap.yaml](k8s/aap.yaml) 中每个队列一个 Deployment。`aap-worker-control` 只跑批次与分片工作流，放在按需节点池上，Spot 回收 work 池时编排不受影响。agent worker 和 tools 用 `topologySpreadConstraints` 按节点分散，并要求至少两台 work 节点（`minDomains: 2`），work 池因此至少保持两台节点。分散按 ReplicaSet 计算（`matchLabelKeys: [pod-template-hash]`），滚动更新后的新副本同样均匀分布。一次 Spot 回收最多带走一半副本；补上的副本等新节点就绪，不会挤到剩下的节点上（[poc-report.md](../docs/poc-report.md) §10）。容器以镜像内的非 root 用户运行，根文件系统只读，`/tmp` 为 emptyDir。[k8s/networkpolicy.yaml](k8s/networkpolicy.yaml) 只放行必要的入站流量：tools 只接受 agent worker 访问，模型网关只接受 agent、eval worker 访问（`/metrics` 同端口，抓取时需另加规则），PostgreSQL 只接受 io worker、Temporal 和 CNPG operator 访问。Temporal 未加策略。第二轮 PoC 在集群上核对过：5 个 Deployment 都以 uid 10001 运行，`/app` 只读，`/tmp` 可写。策略放行的连接都可达：agent → tools，agent、eval → 网关，io → PostgreSQL，control → Temporal。其余组合都超时，例如 eval、io → tools，agent、eval、control、tools → PostgreSQL，io、control、tools → 网关。
+[k8s/aap.yaml](k8s/aap.yaml) 中每个队列一个 Deployment。`aap-worker-control` 只跑批次与分片工作流，放在按需节点池上，Spot 回收 work 池时编排不受影响。agent worker 和 tools 用 `topologySpreadConstraints` 按节点分散，并要求至少两台 work 节点（`minDomains: 2`），work 池因此至少保持两台节点。分散按 ReplicaSet 计算（`matchLabelKeys: [pod-template-hash]`），滚动更新后的新副本同样均匀分布。一次 Spot 回收最多带走一半副本；补上的副本等新节点就绪，不会挤到剩下的节点上（[poc-report.md](../docs/poc-report.md) §10）。容器以镜像内的非 root 用户运行，根文件系统只读，`/tmp` 为 emptyDir。[k8s/networkpolicy.yaml](k8s/networkpolicy.yaml) 只放行必要的入站流量：tools 只接受 agent worker 访问，PostgreSQL 只接受 io worker、Temporal 和 CNPG operator 访问。Temporal 未加策略。第二轮 PoC 在集群上核对过：5 个 Deployment 都以 uid 10001 运行，`/app` 只读，`/tmp` 可写。策略放行的连接都可达：agent → tools，io → PostgreSQL，control → Temporal。其余组合都超时，例如 eval、io → tools，agent、eval、control、tools → PostgreSQL。
 
 | 变量 | 用途 |
 |---|---|
 | `AAP_IMAGE` | 平台镜像 |
 | `AAP_DATA_ROOT` | 数据根：bag、索引、派生物、结果、Iceberg 表。Azure 上用 `abfss://<container>@<account>.dfs.core.windows.net`；PyIceberg 0.12 不识别 `az://` |
 | `AZURE_STORAGE_ACCOUNT_NAME` | adlfs 账户名。不提供密钥或 SAS 时，adlfs 回落到 `DefaultAzureCredential`（Workload Identity） |
+| `LITELLM_BASE_URL` | LiteLLM 的 v1 根地址，agent、eval worker 必须能访问。key 来自 Secret `litellm-key` |
 
-其余运行参数在 `aap-config` ConfigMap 与各 Deployment 中：`TEMPORAL_ADDRESS`、`AAP_TOOLS_URL`、`MODEL_GATEWAY_BASE_URL`、`AAP_PG_DSN`、`AAP_ICEBERG_CATALOG_URI`、`AAP_MAX_ACTIVITIES`。PostgreSQL 口令来自 CNPG 生成的 Secret `pg-app`，DSN 在 io worker 内由 `$(PGPASSWORD)` 拼接，不写入任何清单。设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（ConfigMap 中有注释示例）后，worker 和网关导出 trace（工具调用的 span 记在 worker 侧）；一个 bag 的工作流运行对应一条 trace，台账记录 `trace_id`（design.md §5.7）。网关进程需要另行设置同一变量。
+其余运行参数在 `aap-config` ConfigMap 与各 Deployment 中：`TEMPORAL_ADDRESS`、`AAP_TOOLS_URL`、`LITELLM_BASE_URL`、`AAP_PG_DSN`、`AAP_ICEBERG_CATALOG_URI`、`AAP_MAX_ACTIVITIES`。PostgreSQL 口令来自 CNPG 生成的 Secret `pg-app`，DSN 在 io worker 内由 `$(PGPASSWORD)` 拼接，不写入任何清单。设置 `OTEL_EXPORTER_OTLP_ENDPOINT`（ConfigMap 中有注释示例）后，worker 导出 trace（工具调用的 span 记在 worker 侧），并经 `traceparent` 头把 trace 传给 LiteLLM；一个 bag 的工作流运行对应一条 trace，台账记录 `trace_id`（design.md §5.7）。
 
 tools、worker 进程内缓存 manifest、信号和工具 schema。`aap prep --force` 重新转换已有 bag，或升级工具定义后，需要 `kubectl rollout restart` 相应 Deployment。
 
-### 5.1 模型网关（三选一）
+### 5.1 LiteLLM
 
-worker 只认 `MODEL_GATEWAY_BASE_URL`（默认 `http://model-gateway:8000/v1`）和可选的 `MODEL_GATEWAY_API_KEY`（来自 Secret `model-gateway-key`），后端怎么换都不改代码。
+agent 和 eval worker 用 `LITELLM_BASE_URL` 和 `LITELLM_API_KEY` 调用 LiteLLM。上游地址、认证、路由和限流都在 LiteLLM 上配置，平台不接触上游凭据。
 
-1. **集群内 `aap gateway`**：AKS 与 Foundry 在同一租户，或已配置跨租户 Workload Identity（design.md §4.6）时使用。清单见 [k8s/gateway.yaml](k8s/gateway.yaml)：以 [gateway/gateway.yaml](gateway/gateway.yaml) 作 ConfigMap 运行 `aap gateway`，`GATEWAY_AZURE_CREDENTIAL=default`，并提供 Service `model-gateway`（与 `tunnel.yaml` 二选一）。身份需要 Foundry 资源上的 Cognitive Services OpenAI User 角色，以及 `system:serviceaccount:aap:aap-gateway` 的联合凭据。PoC 未走这条路，因为实验订阅与 Foundry 不在同一租户，用户也选择不在 Foundry 租户新建身份，所以这份清单未实测。
-2. **开发机网关 + 反向隧道（PoC 实际使用）**：网关跑在已有 Entra 登录的机器上，经 chisel 反向隧道接入集群。
+- `model_list` 中要有配方使用的模型名，目前两个配方的标注和抽检都用 `FW-DeepSeek-V4.1-Flash-1214`。模型需要支持图像输入、工具调用和 JSON 输出。
+- 开发机上只监听 `127.0.0.1` 的 LiteLLM，集群内的 Pod 访问不到。集群需要一个可达的 LiteLLM 地址。
+- 建议给平台单独签发 key，并在 LiteLLM 上为它设总额上限。平台自己的预算按批次控制。
+- LiteLLM 2026 年发生过两次供应链投毒（design.md ADR-4）。自行部署时按摘要固定镜像，并用 cosign 验签。
+- 部署后运行 `uv run python examples/release_check.py --live "$HISTORIES"`，检查图片、工具和 JSON 能力，会产生少量费用。
 
-   ```bash
-   # 运维机：网关只监听本机回环地址
-   export FOUNDRY_ENDPOINT=https://<foundry-resource>.openai.azure.com FOUNDRY_DEPLOYMENT=<deployment>
-   export AZURE_SUBSCRIPTION_ID=<foundry-subscription> GATEWAY_AZURE_CREDENTIAL=cli MODEL_BUDGET_USD=<hard-cap> GATEWAY_STATE_FILE=./gateway-spend.json
-   aap gateway --config deploy/gateway/gateway.yaml --host 127.0.0.1 --port 8000 &
-   kubectl apply -n aap -f deploy/k8s/tunnel.yaml
-   kubectl port-forward -n aap deploy/model-gateway-tunnel 9000:8080 &
-   chisel client --keepalive 25s http://127.0.0.1:9000 R:8000:127.0.0.1:8000
-   ```
+更换 key 后更新 Secret，再重启两个 worker：
 
-   隧道控制端口只能经 port-forward 访问；与集群内网关一样，NetworkPolicy 只放行 agent、eval worker 访问 8000 端口。`GATEWAY_STATE_FILE` 让预算计数跨网关重启保留。port-forward 和 chisel 断线后需要循环重连，自行用 systemd 或 shell 循环守护。
-3. **客户 LiteLLM**：见 [gateway/litellm.yaml](gateway/litellm.yaml)。LiteLLM 自己获取并刷新 Entra token（`enable_azure_ad_token_refresh`，凭据类型由 `AZURE_CREDENTIAL` 选择），没有 master key 时拒绝启动。
-
-   ```bash
-   printf '%s' "$LITELLM_KEY" | kubectl create secret generic model-gateway-key -n aap --from-file=api-key=/dev/stdin
-   kubectl rollout restart -n aap deploy/aap-worker-agent deploy/aap-worker-eval deploy/aap-worker-control
-   ```
-
-   把 Service `model-gateway` 指向 LiteLLM，或直接改 `MODEL_GATEWAY_BASE_URL`。LiteLLM 上必须有 `annotator-vlm`、`judge-llm` 两个别名。
-
-压测和故障注入用 mock 后端：把 `aap-config` 里的 `MODEL_GATEWAY_BASE_URL` 改为 `http://model-gateway-mock:8000/v1`，然后重启 worker。
+```bash
+kubectl rollout restart -n aap deploy/aap-worker-agent deploy/aap-worker-eval
+```
 
 ## 6. 数据准备
 
@@ -201,7 +196,7 @@ $X aap export --batch-id <batch> --recipe-version <recipe-version>   # 重新导
 kubectl port-forward -n aap svc/temporal-web 8080:8080      # Temporal UI
 ```
 
-人工复核在批次结束后进行：`aap review` 更新台账中 `needs_review` 记录的结论，再用 `aap export` 重导出该批次。批次成员来自批次自身的分片清单，用新 batch id 重跑部分任务不会改变旧批次的导出范围。网关预算耗尽时，批次自动暂停（未完成的任务放回队列）。在网关侧调整预算后，执行 `aap resume --batch-id <batch>` 继续。`aap status` 顶层的 `counts` 只汇总已结束的 shard；运行中 shard 已完成的计数和队列中待跑的任务数在 `running` 字段中。
+人工复核在批次结束后进行：`aap review` 更新台账中 `needs_review` 记录的结论，再用 `aap export` 重导出该批次。批次成员来自批次自身的分片清单，用新 batch id 重跑部分任务不会改变旧批次的导出范围。用 `--budget <美元>` 提交的批次在余额不够开始下一个任务时自动暂停。执行 `aap resume --batch-id <batch> --budget <新额度>` 继续。`aap status` 顶层的 `counts` 只汇总已结束的 shard；运行中 shard 已完成的计数和队列中待跑的任务数在 `running` 字段中。
 
 ## 8. 停止与清理
 
@@ -237,4 +232,4 @@ PoC 中第一次 `az aks delete` 失败：托管 VNet 有两个子网关联了 N
 | 存储类 | `managed-csi-premium` | 本地 CSI（如 Ceph RBD、Longhorn），改 [k8s/postgres.yaml](k8s/postgres.yaml) |
 | 节点选择 | `pool=platform` / `pool=work`，Spot 容忍 | 给节点打同样的 `pool` 标签；没有 Spot 时容忍项无害 |
 | operator 节点 | `kubernetes.azure.com/mode: system` | 改 [helm/cnpg-values.yaml](helm/cnpg-values.yaml)、[helm/kuberay-values.yaml](helm/kuberay-values.yaml) 中的 nodeSelector |
-| 模型网关 | Foundry（Entra） | 客户 LiteLLM 或 vLLM 等 OpenAI 兼容端点（§5.1） |
+| 模型 | LiteLLM（§5.1） | 相同，上游可以是自托管的 vLLM |
