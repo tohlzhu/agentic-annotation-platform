@@ -201,6 +201,11 @@ async def drain_pending():
             await reconcile(rv, task)
 
 
+def cost(record: dict) -> float:
+    """What a task run cost: its answered model calls plus the ceiling of those that may have been billed."""
+    return sum(c.get("cost_usd", 0) for c in record.get("calls") or []) + record.get("unknown_usd", 0)
+
+
 def history(record):
     while record:
         yield record
@@ -276,6 +281,7 @@ async def apply_review(task_id: str, recipe_version: str, decision: dict, *, exp
         if new["status"] == "accepted" and old.get("evidence") is not None:
             from aap import evaluator, recipes
             recipe = old.get("recipe") or recipes.get(recipe_version)
+            new["evidence"] = [*old["evidence"], *await asyncio.to_thread(evaluator.cited_beyond, recipe, new)]
             checks = await asyncio.to_thread(evaluator.validate_review, recipe, new)
             if checks:
                 raise ValueError("Invalid review: " + ", ".join(checks[:5]))

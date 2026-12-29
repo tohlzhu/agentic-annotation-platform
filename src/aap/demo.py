@@ -1,4 +1,8 @@
-"""Offline pilot. Synthetic media, real MCP, Temporal and Iceberg; no outbound inference by default."""
+"""Local demo on synthetic drives with real MCP tools, Temporal and Iceberg.
+
+The model is the one the recipe names, called through LiteLLM (LITELLM_API_KEY, LITELLM_BASE_URL). `--offline`
+replaces it with the deterministic stub in aap.stub.
+"""
 
 import argparse
 import asyncio
@@ -16,10 +20,11 @@ import uvicorn
 from PIL import Image, ImageDraw
 from temporalio.testing import WorkflowEnvironment
 
-from aap import recipes, storage
+from aap import cli, recipes, storage, stub
 from aap.bag.index import bag_uri, build_index, index_uri
 from aap.bag.mcapio import BagWriter
 from aap.prep.common import to_jpeg
+from aap.workflows import HINT
 
 
 def frame(t, lateral, side):
@@ -103,25 +108,23 @@ def prepare_demo(root: Path):
 
 
 def annotation_turn(messages):
-    """Use only observations returned to this conversation, never the input ID or expected outputs."""
-    from aap.gateway.mock import _tool_call
-
+    """Offline agent: uses only observations returned to this conversation, never the input ID or expected outputs."""
     replies = [
         json.loads(m["content"]) for m in messages if m["role"] == "tool" and m["content"].startswith("{")
     ]
     if not replies:
         return [
-            _tool_call("get_vehicle_signals", {"signals": ["speed_mps", "accel_long_mps2"]}),
-            _tool_call("get_ego_trajectory", {}),
-            _tool_call("get_frames", {"camera": "front", "start_s": 7, "end_s": 11, "max_frames": 3}),
-            _tool_call("get_lidar_bev", {"t_s": 9}),
+            stub.tool_call("get_vehicle_signals", {"signals": ["speed_mps", "accel_long_mps2"]}),
+            stub.tool_call("get_ego_trajectory", {}),
+            stub.tool_call("get_frames", {"camera": "front", "start_s": 7, "end_s": 11, "max_frames": 3}),
+            stub.tool_call("get_lidar_bev", {"t_s": 9}),
         ]
     signals = next(r for r in replies if r.get("kind") == "signal")
     trajectory = next(r for r in replies if r.get("kind") == "trajectory")
     lateral = abs(trajectory["final_offset_m"]["left"]) > 2
     views = [r for r in replies if r.get("frames")]
     if lateral and len(views) == 1:
-        return [_tool_call("get_frames", {"camera": "side", "start_s": 7, "end_s": 11, "max_frames": 3})]
+        return [stub.tool_call("get_frames", {"camera": "side", "start_s": 7, "end_s": 11, "max_frames": 3})]
     missing = None in signals["series"]["speed_mps"]
     img = views[-1]["frames"][1]
     ref = {"source": "frame", "camera": img["camera"], "t_s": img["t_s"]}
@@ -132,6 +135,10 @@ def annotation_turn(messages):
         "evidence": [ref],
         "confidence": 0.4 if missing or lateral else 0.93,
     }
+    # The recorded shift alone leaves the label open; a reviewer's instruction settles it.
+    told = any(m["role"] == "user" and str(m["content"]).startswith(HINT) for m in messages)
+    if lateral and told:
+        scene["confidence"] = 0.9
     ann = {
         "scene": scene,
         "events": [],
@@ -152,35 +159,19 @@ def annotation_turn(messages):
             }
         )
         ann["summary"] = "Braking to rest"
-    return [_tool_call("submit_annotation", ann)]
-
-
-def mock_gateway(root):
-    from aap.gateway.app import create_app
-    from aap.gateway.config import GatewayConfig
-
-    price = {"input": 0.3, "output": 1.2, "cached_input": 0.006}
-    return create_app(
-        GatewayConfig.model_validate(
+    if lateral and told:
+        path = trajectory["points"]
+        moving = [p["t_s"] for p in path if 0.2 < abs(p["y"]) < abs(path[-1]["y"]) - 0.2]
+        ann["events"].append(
             {
-                "state_file": str(root / "demo-spend.json"),
-                "aliases": {
-                    "annotator-vlm": {
-                        "backend": "mock",
-                        "model": "demo-v1",
-                        "price_per_mtok": price,
-                        "mock": {"demo": True, "one_429": True, "latency_s": 0.45},
-                    },
-                    "judge-llm": {
-                        "backend": "mock",
-                        "model": "demo-judge",
-                        "price_per_mtok": price,
-                        "mock": {"latency_s": 0.1, "json_response": {"agree": True, "score": 1}},
-                    },
-                },
+                "type": "lane_change_right" if path[-1]["y"] < 0 else "lane_change_left",
+                "start_s": moving[0],
+                "end_s": moving[-1],
+                "confidence": 0.9,
+                "evidence": [ref, {"source": "trajectory", "t_s": path[0]["t_s"], "end_s": path[-1]["t_s"]}],
             }
         )
-    )
+    return [stub.tool_call("submit_annotation", ann)]
 
 
 async def run(args):
@@ -199,49 +190,54 @@ async def run(args):
         os.environ["AAP_ICEBERG_CATALOG_URI"] = f"sqlite:///{root}/catalog.db"
     elif not all(os.environ.get(k) for k in ["AAP_PG_DSN", "AAP_ICEBERG_CATALOG_URI"]):
         raise ValueError("Configure isolated PostgreSQL and Iceberg catalog DSNs")
-    for k in ("AAP_TOOLS_URL", "AZURE_STORAGE_ACCOUNT_NAME", "AAP_MODEL_VERSION"):
+    for k in ("AAP_TOOLS_URL", "AZURE_STORAGE_ACCOUNT_NAME"):
         os.environ.pop(k, None)
     os.environ["AAP_PROJECT"] = "demo"
-    recipes.load_all()
+    loaded = recipes.load_all()
     prepare_demo(root)
     binary = args.temporal_bin or shutil.which("temporal")
     if not binary:
         raise ValueError("Install Temporal CLI or supply --temporal-bin for offline execution")
     async with AsyncExitStack() as stack:
+        if args.offline:
+            sock = stack.enter_context(socket.socket())
+            sock.bind(("127.0.0.1", 0))
+            os.environ.update(LITELLM_BASE_URL=f"http://127.0.0.1:{sock.getsockname()[1]}/v1", LITELLM_API_KEY="unused",
+                              AAP_MODEL_VERSION=stub.MODEL, AAP_JUDGE_VERSION=stub.MODEL)
+            model = stub.create_app(latency_s=0.45, agent=annotation_turn)
+            server = uvicorn.Server(uvicorn.Config(model, access_log=False, log_level="warning"))
+            server.capture_signals = nullcontext
+            serving = asyncio.create_task(server.serve(sockets=[sock]))
+
+            async def close_stub():
+                server.should_exit = True
+                await serving
+
+            stack.push_async_callback(close_stub)
+            while not server.started:
+                if serving.done():
+                    await serving
+                    raise RuntimeError("The offline model stub failed to start")
+                await asyncio.sleep(0.05)
+        try:
+            for spec in loaded.values():
+                await cli.models(spec)
+        except ValueError as e:   # tell now, not at the first submission
+            raise SystemExit(f"{e}\nCheck LITELLM_BASE_URL and LITELLM_API_KEY, or use --offline") from None
         env = await stack.enter_async_context(
             await WorkflowEnvironment.start_local(
                 dev_server_existing_path=binary, dev_server_database_filename=str(root / "temporal.db")
             )
         )
-        if not args.live:
-            os.environ.pop("MODEL_GATEWAY_API_KEY", None)
-            sock = stack.enter_context(socket.socket())
-            sock.bind(("127.0.0.1", 0))
-            os.environ["MODEL_GATEWAY_BASE_URL"] = f"http://127.0.0.1:{sock.getsockname()[1]}/v1"
-            server = uvicorn.Server(uvicorn.Config(mock_gateway(root), access_log=False, log_level="warning"))
-            server.capture_signals = nullcontext
-            gateway = asyncio.create_task(server.serve(sockets=[sock]))
-
-            async def close_gateway():
-                server.should_exit = True
-                await gateway
-
-            stack.push_async_callback(close_gateway)
-            while not server.started:
-                if gateway.done():
-                    await gateway
-                    raise RuntimeError("Gateway failed to start")
-                await asyncio.sleep(0.05)
-        elif not os.getenv("MODEL_GATEWAY_BASE_URL") or not os.getenv("AAP_MODEL_REGION"):
-            raise ValueError("Explicit live gateway URL and AAP_MODEL_REGION required")
         for worker in make_workers(env.client, ["control", "agent", "eval", "io"], 32):
             await stack.enter_async_context(worker)
-        app = web.create_app(env.client, demo=True, live=args.live)
+        app = web.create_app(env.client, demo=True)
         frontend = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=args.port, access_log=False))
         frontend.capture_signals = nullcontext
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, setattr, frontend, "should_exit", True)
+        print(f"Workbench: http://127.0.0.1:{args.port}", flush=True)
         await frontend.serve()
 
 
@@ -251,5 +247,5 @@ def main():
     p.add_argument("--temporal-bin")
     p.add_argument("--port", type=int, default=8090)
     p.add_argument("--postgres", action="store_true", help="Use a dedicated test database")
-    p.add_argument("--live", action="store_true", help="Allow billed inference on synthetic inputs")
+    p.add_argument("--offline", action="store_true", help="Use the deterministic model stub; no LiteLLM, no spend")
     asyncio.run(run(p.parse_args()))

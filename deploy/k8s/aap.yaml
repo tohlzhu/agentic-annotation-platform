@@ -1,8 +1,8 @@
-# Platform processes: MCP bag tools, Temporal workers per queue, mock model gateway.
+# Platform processes: MCP bag tools and Temporal workers per queue.
 # Each component has its own ServiceAccount (deploy/k8s/serviceaccount-azure.yaml); only the io worker
 # holds PostgreSQL credentials. Containers run as the image's non-root user on a read-only root filesystem.
 # Rendered with envsubst; only the variables listed in deploy/README.md are substituted:
-#   envsubst '$AAP_IMAGE $AAP_DATA_ROOT $AZURE_STORAGE_ACCOUNT_NAME' < deploy/k8s/aap.yaml | kubectl apply -n aap -f -
+#   envsubst '$AAP_IMAGE $AAP_DATA_ROOT $AZURE_STORAGE_ACCOUNT_NAME $LITELLM_BASE_URL' < deploy/k8s/aap.yaml | kubectl apply -n aap -f -
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -13,8 +13,7 @@ data:
   TEMPORAL_ADDRESS: temporal-frontend:7233
   TEMPORAL_NAMESPACE: default
   AAP_TOOLS_URL: http://aap-tools:8080/mcp
-  # model-gateway: the real gateway (deploy/k8s/tunnel.yaml); model-gateway-mock for load and chaos tests.
-  MODEL_GATEWAY_BASE_URL: http://model-gateway:8000/v1
+  LITELLM_BASE_URL: ${LITELLM_BASE_URL}   # e.g. http://litellm:4000/v1; must be reachable from the agent and eval pods
   # OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4318   # spans are exported only when set
 ---
 apiVersion: apps/v1
@@ -90,8 +89,8 @@ spec:
           envFrom: [{configMapRef: {name: aap-config}}]
           env:
             - {name: AAP_MAX_ACTIVITIES, value: "200"}
-            - name: MODEL_GATEWAY_API_KEY   # only for gateways that require a key (e.g. a LiteLLM virtual key)
-              valueFrom: {secretKeyRef: {name: model-gateway-key, key: api-key, optional: true}}
+            - name: LITELLM_API_KEY
+              valueFrom: {secretKeyRef: {name: litellm-key, key: api-key}}
           resources: {requests: {cpu: "1", memory: 2Gi}, limits: {memory: 4Gi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts: [{name: tmp, mountPath: /tmp}]
@@ -120,8 +119,8 @@ spec:
           args: [worker, --queues, eval]
           envFrom: [{configMapRef: {name: aap-config}}]
           env:
-            - name: MODEL_GATEWAY_API_KEY   # only for gateways that require a key (e.g. a LiteLLM virtual key)
-              valueFrom: {secretKeyRef: {name: model-gateway-key, key: api-key, optional: true}}
+            - name: LITELLM_API_KEY
+              valueFrom: {secretKeyRef: {name: litellm-key, key: api-key}}
           resources: {requests: {cpu: 500m, memory: 1Gi}, limits: {memory: 2Gi}}
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts: [{name: tmp, mountPath: /tmp}]
@@ -192,39 +191,3 @@ spec:
           securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
           volumeMounts: [{name: tmp, mountPath: /tmp}]
       volumes: [{name: tmp, emptyDir: {sizeLimit: 1Gi}}]
----
-# Zero-cost backend with the same aliases (deploy/gateway/gateway-mock.yaml), for E3 / E5.
-#   kubectl create configmap gateway-mock -n aap --from-file=gateway.yaml=deploy/gateway/gateway-mock.yaml
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-  name: aap-gateway-mock
-  labels: &labels {app.kubernetes.io/name: aap-gateway-mock, app.kubernetes.io/part-of: aap}
-spec:
-  replicas: 1
-  selector: {matchLabels: *labels}
-  template:
-    metadata:
-      labels: *labels
-    spec:
-      nodeSelector: {pool: platform}
-      automountServiceAccountToken: false
-      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
-      containers:
-        - name: gateway
-          image: ${AAP_IMAGE}
-          args: [gateway, --config, /etc/aap/gateway.yaml, --host, 0.0.0.0, --port, "8000"]
-          ports: [{containerPort: 8000, name: http}]
-          volumeMounts: [{name: config, mountPath: /etc/aap}, {name: tmp, mountPath: /tmp}]
-          readinessProbe: {httpGet: {path: /healthz, port: http}, periodSeconds: 5}
-          resources: {requests: {cpu: 250m, memory: 1Gi}, limits: {memory: 2Gi}}
-          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
-      volumes: [{name: config, configMap: {name: gateway-mock}}, {name: tmp, emptyDir: {sizeLimit: 1Gi}}]
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: model-gateway-mock
-spec:
-  selector: {app.kubernetes.io/name: aap-gateway-mock}
-  ports: [{port: 8000, targetPort: http, name: http}]

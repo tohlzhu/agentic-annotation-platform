@@ -1,12 +1,14 @@
-"""The annotation agent: a LangGraph StateGraph executed durably by Temporal (temporalio-langgraph).
+r"""The annotation agent: a LangGraph StateGraph executed durably by Temporal (temporalio-langgraph).
 
-  START -> observe -> call_model -> call_tools -> call_model -> ... -> finalize -> END
-                         ^                                              |
-                         +---------- one schema repair turn ------------+
+  START -> observe -> gate -> call_model -> call_tools -> gate -> ... -> finalize -> END
+                       ^  \                                               |
+                       |   +-> END when a person takes the task over      |
+                       +------------- one schema repair turn -------------+
 
 observe, call_model and call_tools run as Temporal activities: retried by their RetryPolicy, and
 their results are recorded in the workflow history, so a crashed worker replays without repeating
-model calls. Routing and finalize run in the workflow and must stay deterministic.
+model calls. Routing, gate and finalize run in the workflow and must stay deterministic. gate comes before
+every model turn: there the workflow publishes its progress and people can pause, instruct or take over.
 
 The state holds only text and storage URIs; call_model resolves image URIs to data URIs just for
 the request, which keeps activity payloads far below Temporal's 2 MB limit.
@@ -26,12 +28,11 @@ from string import Template
 from typing import Annotated, TypedDict
 
 from langgraph.graph import END, START, StateGraph
-from temporalio import activity
+from temporalio import activity, workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 
 from aap import llm, recipes, storage
-from aap.gateway.limits import estimate_split
 from aap.tools import client as tools
 
 SUBMIT = "submit_annotation"
@@ -42,8 +43,6 @@ class AgentState(TypedDict, total=False):
     recipe: dict
     source: dict
     model_version: str
-    batch_id: str
-    batch_budget: float
     failure: str
     calls: Annotated[list[dict], operator.add]
     task_id: str
@@ -62,7 +61,7 @@ class AgentState(TypedDict, total=False):
     repairs: int
     annotation: dict | None
     errors: list[str]
-    status: str                    # submitted | invalid | repairing
+    status: str                    # submitted | invalid | repairing | taken_over
 
 
 def _run_id() -> str:
@@ -98,7 +97,7 @@ def _strip_uris(value, hidden: frozenset = frozenset()):
     return value
 
 
-def _evidence_of(name: str, result: dict) -> list[dict]:
+def evidence_of(name: str, result: dict) -> list[dict]:
     if name == "get_frames":
         return [{k: f[k] for k in ("kind", "camera", "t_s", "uri")} for f in result["frames"]]
     if name == "get_lidar_bev":
@@ -110,15 +109,10 @@ def _evidence_of(name: str, result: dict) -> list[dict]:
     return []
 
 
-def bind(state, evidence):
+def bind(source: dict, bag_id: str, evidence: list[dict]) -> None:
     for item in evidence:
-        item["source_version"] = state.get("source",{}).get("indexed_checksum",state["bag_id"])
+        item["source_version"] = source.get("indexed_checksum", bag_id)
         item["id"] = hashlib.sha256(json.dumps(item,sort_keys=True).encode()).hexdigest()
-
-
-def call_options(state):
-    return {"aap_batch":state.get("batch_id"),"aap_limit":state.get("batch_budget"),
-            "aap_model":state.get("model_version") if state.get("model_version") != (state.get("recipe") or {}).get("model_alias") else None}
 
 
 async def observe(state: AgentState) -> dict:
@@ -149,8 +143,9 @@ async def observe(state: AgentState) -> dict:
                 raise RuntimeError(f"initial get_frames failed for {bag_id}: {frames}")
             log.append({"tool": "get_frames", "ok": True, "ms": round((time.monotonic() - t0) * 1000),
                         "phase": "observe"})
-    evidence = _evidence_of("get_frames", frames)
-    bind(state,evidence)
+    evidence = evidence_of("get_frames", frames)
+    bind(state.get("source", {}), bag_id, evidence)
+    log[-1]["evidence"] = [e["id"] for e in evidence]
     context = state.get("source",{}).get("context",{})
     text = (f"Observed context: {json.dumps(context)}\nBag {bag_id}. Overview (from get_bag_overview):\n"
             f"{json.dumps(overview, separators=(',', ':'))}\n"
@@ -193,6 +188,11 @@ def _submit_tool(recipe: dict) -> dict:
 
 
 async def call_model(state: AgentState) -> dict:
+    # Heartbeats let another worker take over 30 s after this one dies instead of after the full timeout.
+    return await llm.heartbeat_while(_call_model(state), MODEL_HEARTBEAT.total_seconds() / 3)
+
+
+async def _call_model(state: AgentState) -> dict:
     recipe = state.get("recipe") or recipes.get(state["recipe_version"])
     budget = recipe["budget"]
     steps, usage = state.get("steps", 0), state.get("usage") or {}
@@ -202,7 +202,7 @@ async def call_model(state: AgentState) -> dict:
         max_steps=state["max_steps"], max_images=budget["max_images"])}
     specs = [*await tools.specs(recipe["tools"]), _submit_tool(recipe)]
     prompt = [system, *state["messages"]]
-    estimate = estimate_split({"messages":prompt,"tools":specs})[0]
+    estimate = llm.estimate_input(prompt, specs)
     info = activity.info()
     call = {"step":steps+1,"attempt":info.attempt,"run":info.workflow_run_id,
             "estimated_input":estimate,"phase":"agent"}
@@ -215,9 +215,9 @@ async def call_model(state: AgentState) -> dict:
     messages = await asyncio.to_thread(_resolve_images, prompt)
     try:
         msg, u = await llm.chat(
-            recipe["model_alias"], messages, run_id=_run_id(), tools=specs,
+            state.get("model_version") or recipe["model_alias"], messages, run_id=_run_id(), tools=specs,
             tool_choice={"type":"function","function":{"name":SUBMIT}} if force else "required",
-            max_tokens=budget["max_output_tokens"], **call_options(state))
+            max_tokens=budget["max_output_tokens"])
     except ApplicationError as exc:
         if exc.non_retryable:
             return stop(exc.type)
@@ -226,9 +226,7 @@ async def call_model(state: AgentState) -> dict:
     total = llm.add_usage(usage,u)
     total["last_prompt_tokens"] = u["prompt_tokens"]
     out = {"messages":[msg], "steps":steps+1, "usage":total,"calls":[{**call,**u}]}
-    if u.get("unknown"):
-        out["failure"] = "UsageUnknown"
-    elif total["prompt_tokens"] > budget["max_input_tokens"] or u["completion_tokens"]>budget["max_output_tokens"]:
+    if total["prompt_tokens"] > budget["max_input_tokens"] or u["completion_tokens"]>budget["max_output_tokens"]:
         out["failure"] = "TaskLimitExceeded"
     elif force and not any(c["function"]["name"] == SUBMIT for c in msg.get("tool_calls", [])):
         out["failure"] = "ForcedSubmissionIgnored"
@@ -239,7 +237,7 @@ async def call_tools(state: AgentState) -> dict:
     recipe = state.get("recipe") or recipes.get(state["recipe_version"])
     max_images = recipe["budget"]["max_images"]
     images = state.get("images", 0)
-    replies, evidence, log, shown, hidden = [], [], [], [], 0
+    replies, evidence, log, shown, hidden, fetched = [], [], [], [], 0, []
     async with tools.session() as s:
         for tc in state["messages"][-1].get("tool_calls", []):
             args = {}
@@ -255,11 +253,12 @@ async def call_tools(state: AgentState) -> dict:
                     ok, result = False, "arguments must be a JSON object"
                 else:
                     ok, result = await tools.call(s, name, {**args, "bag_id": state["bag_id"]})
-            log.append({"tool": name, "ok": ok, "args":args if isinstance(args,dict) else {}, "ms": round((time.monotonic() - t0) * 1000), "phase": "agent"})
+            log.append({"tool": name, "ok": ok, "args":args if isinstance(args,dict) else {}, "ms": round((time.monotonic() - t0) * 1000), "phase": "agent", "step": state["steps"]})
+            first = len(evidence)
             if ok:
                 # Only what the model actually saw can be cited: images beyond the budget are not evidence.
                 not_attached = set()
-                for it in _evidence_of(name, result):
+                for it in evidence_of(name, result):
                     if "uri" not in it:
                         evidence.append(it)
                     elif images < max_images:
@@ -272,8 +271,11 @@ async def call_tools(state: AgentState) -> dict:
                 content = json.dumps(_strip_uris(result, frozenset(not_attached)), separators=(",", ":"))
             else:
                 content = f"ERROR: {result}"
+            fetched.append(evidence[first:])
             replies.append({"role": "tool", "tool_call_id": tc["id"], "content": content})
-    bind(state,evidence)
+    bind(state.get("source", {}), state["bag_id"], evidence)
+    for entry, items in zip(log, fetched):
+        entry["evidence"] = [e["id"] for e in items]
     if shown or hidden:
         note = (f"{hidden} more image(s) not attached (marked attached=false): image budget exhausted. "
                 "They are not evidence and must not be cited.") if hidden else ""
@@ -316,9 +318,17 @@ def finalize(state: AgentState) -> dict:
             "force_submit": True, "status": "repairing", "errors": errors}
 
 
+async def gate(state: AgentState) -> dict:
+    return await workflow.instance().gate(state)   # BagWorkflow.gate
+
+
 def _entry(state: AgentState) -> str:
-    # A run that already has messages is an evaluator retry: continue the conversation.
-    return "call_model" if state.get("messages") else "observe"
+    # A run that already has messages is another pass (evaluator or reviewer feedback): continue the conversation.
+    return "gate" if state.get("messages") else "observe"
+
+
+def _after_gate(state: AgentState) -> str:
+    return END if state.get("status") == "taken_over" else "call_model"
 
 
 def _after_model(state: AgentState) -> str:
@@ -331,13 +341,11 @@ def _after_model(state: AgentState) -> str:
 
 
 def _after_finalize(state: AgentState) -> str:
-    return "call_model" if state["status"] == "repairing" else END
+    return "gate" if state["status"] == "repairing" else END
 
 
 _TOOL_RETRY = RetryPolicy(initial_interval=timedelta(seconds=1), maximum_attempts=5)
-# Rate limits and 5xx are retried with backoff; non-retryable errors (budget, 4xx) fail fast.
-_MODEL_RETRY = RetryPolicy(initial_interval=timedelta(seconds=2), backoff_coefficient=2.0,
-                           maximum_interval=timedelta(seconds=60), maximum_attempts=8)
+MODEL_HEARTBEAT = timedelta(seconds=30)
 
 
 def build_graph() -> StateGraph:
@@ -345,13 +353,16 @@ def build_graph() -> StateGraph:
     g.add_node("observe", observe, metadata={
         "execute_in": "activity", "start_to_close_timeout": timedelta(minutes=2), "retry_policy": _TOOL_RETRY})
     g.add_node("call_model", call_model, metadata={
-        "execute_in": "activity", "start_to_close_timeout": timedelta(minutes=4), "retry_policy": _MODEL_RETRY})
+        "execute_in": "activity", "start_to_close_timeout": timedelta(minutes=4),
+        "heartbeat_timeout": MODEL_HEARTBEAT, "retry_policy": llm.RETRY})
     g.add_node("call_tools", call_tools, metadata={
         "execute_in": "activity", "start_to_close_timeout": timedelta(minutes=2), "retry_policy": _TOOL_RETRY})
+    g.add_node("gate", gate, metadata={"execute_in": "workflow"})
     g.add_node("finalize", finalize, metadata={"execute_in": "workflow"})
-    g.add_conditional_edges(START, _entry, ["observe", "call_model"])
-    g.add_edge("observe", "call_model")
+    g.add_conditional_edges(START, _entry, ["observe", "gate"])
+    g.add_edge("observe", "gate")
+    g.add_conditional_edges("gate", _after_gate, ["call_model", END])
     g.add_conditional_edges("call_model", _after_model, ["call_tools", "finalize"])
-    g.add_edge("call_tools", "call_model")
-    g.add_conditional_edges("finalize", _after_finalize, ["call_model", END])
+    g.add_edge("call_tools", "gate")
+    g.add_conditional_edges("finalize", _after_finalize, ["gate", END])
     return g

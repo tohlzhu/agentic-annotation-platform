@@ -18,7 +18,7 @@ import json
 import numpy as np
 
 from aap import llm, recipes, traffic
-from aap.agent.graph import data_uri
+from aap.agent.graph import bind, data_uri, evidence_of
 from aap.tools import bagtools
 
 ACCEPT, RETRY, REVIEW = "accept", "retry", "review"
@@ -88,6 +88,35 @@ def check_evidence(annotation: dict, evidence: list[dict], recipe: dict | None =
     if corner.get("is_corner_case") and (not corner.get("evidence") or "confidence" not in corner):
         errors.append("corner_case: missing_support")
     return errors
+
+
+def cited_beyond(recipe: dict, record: dict) -> list[dict]:
+    """What a reviewer cites although the agent never fetched it. A reviewer can see the whole clip, so these
+    items are fetched now and become evidence of the record."""
+    known, bag_id = record["evidence"], record["bag_id"]
+    if not check_evidence(record["annotation"], known, recipe):
+        return []
+    m, found = bagtools.manifest(bag_id), {}
+    for _path, claim in recipes.claims(record["annotation"]):
+        for ref in claim["evidence"]:
+            source = ref["source"]
+            if source in ("frame", "bev"):
+                if any(_cites(ref, e) for e in known):
+                    continue
+                try:
+                    result = ({"frames": [bagtools.nearest_frame(bag_id, ref.get("camera"), ref["t_s"])]}
+                              if source == "frame" else bagtools.get_lidar_bev(bag_id, ref["t_s"]))
+                except bagtools.ToolError:
+                    continue   # stays unsupported, check_evidence names it
+                items = evidence_of("get_frames" if source == "frame" else "get_lidar_bev", result)
+            elif source == "signal":
+                items = [{"kind": "signal", "window_s": [0.0, m["duration_s"]], "signals": sorted(m["signals"])}]
+            else:
+                items = [{"kind": "trajectory", "window_s": [0.0, m["duration_s"]]}] if "x_m" in m["signals"] else []
+            found.update({json.dumps(i, sort_keys=True): {**i, "by": "reviewer"} for i in items})
+    extra = list(found.values())
+    bind(record.get("source") or {}, bag_id, extra)
+    return extra
 
 
 def validate_review(recipe, record):
@@ -174,7 +203,8 @@ def _verdict(content: str | None) -> dict:
     return {"agree": out["agree"], "score": out.get("score"), "issues": issues}
 
 
-async def judge(recipe: dict, annotation: dict, evidence: list[dict], run_id: str, **options) -> tuple[dict, dict]:
+async def judge(recipe: dict, annotation: dict, evidence: list[dict], run_id: str,
+                model: str | None = None) -> tuple[dict, dict]:
     refs = [r for _p, c in recipes.claims(annotation) for r in c["evidence"] if r["source"] in ("frame", "bev")]
     images, seen = [], set()
     for e in evidence:
@@ -193,20 +223,20 @@ async def judge(recipe: dict, annotation: dict, evidence: list[dict], run_id: st
         caption = (f"camera={e['camera']} t_s={e['t_s']}" if e["kind"] == "frame"
                    else f"LiDAR BEV t_s={e['t_s']} range_m={e.get('range_m')}")
         parts += [{"type": "text", "text": caption}, {"type": "image_url", "image_url": {"url": uri}}]
-    msg, usage = await llm.chat(recipe["judge_alias"], [{"role": "system", "content": JUDGE_PROMPT},
+    msg, usage = await llm.chat(model or recipe["judge_alias"], [{"role": "system", "content": JUDGE_PROMPT},
                                                         {"role": "user", "content": parts}],
-                                run_id=run_id, response_format={"type": "json_object"}, max_tokens=512, **options)
+                                run_id=run_id, response_format={"type": "json_object"}, max_tokens=llm.JUDGE_TOKENS)
     return {**_verdict(msg["content"]), "images": len(images)}, usage
 
 
 async def evaluate(recipe: dict, task_id: str, bag_id: str, annotation: dict, evidence: list[dict],
-                   attempt: int, run_id: str, **options) -> dict:
+                   attempt: int, run_id: str, source: dict | None = None, judge_model: str | None = None) -> dict:
     signals = await asyncio.to_thread(bagtools.load_signals, bag_id)
     checks = {"evidence": check_evidence(annotation, evidence, recipe),
               "rules": check_rules(recipe, annotation, signals),
               "unverifiable": unverifiable(recipe, annotation, signals),
               "confidence": low_confidence(recipe, annotation)}
-    checks["unverifiable"].extend(traffic.checks(annotation,options.pop("source",{})))
+    checks["unverifiable"].extend(traffic.checks(annotation, source or {}))
     if annotation.get("corner_case",{}).get("is_corner_case","missing") is None:
         checks["unverifiable"].append("corner_case: undecidable")
     links = evidence_ids(recipe,annotation,evidence)
@@ -216,10 +246,7 @@ async def evaluate(recipe: dict, task_id: str, bag_id: str, annotation: dict, ev
     if any(checks.values()):
         return {**result, "verdict": REVIEW}
     if sampled(task_id, recipe["acceptance"]["judge_sample_rate"]):
-        result["judge"], result["usage"] = await judge(recipe, annotation, evidence, run_id, **options)
-        if result["usage"].get("unknown"):
-            checks["unverifiable"].append("judge_usage_unknown")
-            return {**result,"verdict":REVIEW}
+        result["judge"], result["usage"] = await judge(recipe, annotation, evidence, run_id, judge_model)
         if not result["judge"]["agree"]:
             return {**result, "verdict": REVIEW}
     return {**result, "verdict": ACCEPT}

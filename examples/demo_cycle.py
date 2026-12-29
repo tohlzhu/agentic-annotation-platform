@@ -1,10 +1,10 @@
-"""Exercise an offline aap demo with the actual HTTP API. Use a new run label to repeat."""
+"""Exercise `aap demo --offline` with the actual HTTP API. Use a new run label to repeat."""
 
 import argparse
 import time
 import uuid
 
-import httpx
+import httpx2
 
 
 def cycle(api, label, *, exercise_budget=False):
@@ -31,7 +31,7 @@ def cycle(api, label, *, exercise_budget=False):
         return post(f"/batches/{name}/actions/{op}", operation_id=uuid.uuid4().hex, **params)
 
     cfg = api.get("/config").json()
-    assert cfg["demo"] and not cfg["live"]
+    assert cfg["demo"] and cfg["simulated"]
     request = {
         "dataset": "driving.jsonl",
         "recipe": next(iter(cfg["recipes"])),
@@ -69,7 +69,7 @@ def cycle(api, label, *, exercise_budget=False):
             "batch_id": overlap,
             "clips": ["C"],
             "scenario": label,
-            "budget": request["budget"],
+            "budget": 1,
             "fault": False,
         },
     )
@@ -102,11 +102,8 @@ def cycle(api, label, *, exercise_budget=False):
     action(label, "retry", budget=1)
     complete = until(label, lambda b: b["state"] == "completed" and b["delivery"]["ready"])
     assert complete["counts"] == {"accepted": 4, "rejected": 1}
-    bill = api.get(f"/batches/{label}/billing").raise_for_status().json()
-    assert not bill["pending"] and bill["cost_usd"] == 0
-    assert abs(complete["simulated"] - bill["simulation_usd"]) < 1e-8
-    assert sum(r["calls"] for r in complete["rows"]) == len(bill["events"])
-    assert reused["cost"] == reused["simulated"] == 0
+    assert complete["cost"] > 0 and complete["reserved"] == complete["unknown"] == 0
+    assert reused["cost"] == 0
     revision = complete["delivery"]["revision"]
     first = action(label, "export")["data"]
     assert first == action(label, "export")["data"]
@@ -166,5 +163,5 @@ if __name__ == "__main__":
     parser.add_argument("--label", default="cycle-" + uuid.uuid4().hex[:8])
     parser.add_argument("--budget-pause", action="store_true")
     args = parser.parse_args()
-    with httpx.Client(base_url=args.url + "/api", timeout=90) as client:
+    with httpx2.Client(base_url=args.url + "/api", timeout=90) as client:
         cycle(client, args.label, exercise_budget=args.budget_pause)

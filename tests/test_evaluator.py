@@ -5,8 +5,8 @@ import pytest
 from conftest import RECIPES_DIR
 from temporalio.testing import ActivityEnvironment
 
-from aap import activities, evaluator, recipes
-from aap.gateway.mock import example_from_schema
+from aap import evaluator, llm, recipes
+from aap.stub import example_from_schema
 
 
 def _recipe() -> dict:
@@ -169,5 +169,5 @@ async def test_evaluation_heartbeats_only_while_it_waits():
         await asyncio.sleep(seconds)
         return seconds
 
-    assert await env.run(activities._heartbeat_while, evaluation(0.01), 0.1) == 0.01 and beats == []
-    assert await env.run(activities._heartbeat_while, evaluation(0.25), 0.1) == 0.25 and beats
+    assert await env.run(llm.heartbeat_while, evaluation(0.01), 0.1) == 0.01 and beats == []
+    assert await env.run(llm.heartbeat_while, evaluation(0.25), 0.1) == 0.25 and beats

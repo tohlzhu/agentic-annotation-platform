@@ -2,7 +2,7 @@
 
 One trace per BagWorkflow run. The trace id is derived from (workflow_id, run_id), so every activity of
 the run (graph nodes, evaluation, commit) shares it without carrying context through workflow history,
-and model calls continue it at the gateway through the W3C `traceparent` header. The root span is
+and model calls continue it at the LiteLLM proxy through the W3C `traceparent` header. The root span is
 virtual (never exported); the result record stores `trace_id` so a ledger row leads to its trace.
 """
 

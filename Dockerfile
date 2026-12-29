@@ -1,4 +1,4 @@
-# One image for every platform process (worker, MCP tools, gateway, prep / Ray); the command selects the role.
+# One image for every platform process (worker, MCP tools, web, prep / Ray); the command selects the role.
 #   docker build -t aap:dev .            (or: az acr build -r <registry> -t aap:<tag> .)
 FROM ghcr.io/astral-sh/uv:0.13.12 AS uv
 

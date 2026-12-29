@@ -2,7 +2,6 @@
 
   aap worker   [--queues control,agent,eval,io]  Temporal workers
   aap tools    [--host --port]                   MCP bag-tool server
-  aap gateway  --config gateway.yaml             model gateway
   aap prep     --name ... [--a2d2-root|--comma-chunk]   convert datasets to indexed MCAP bags
   aap submit   --batch-id B --manifest M --recipe recipes/scene-event-tagging [--wait]
   aap status | pause | resume  --batch-id B
@@ -21,9 +20,6 @@ import os
 import statistics
 import sys
 from collections import Counter
-
-# USD per million tokens; DeepSeek-V4.1-Flash, Foundry Global Standard (checked 2026-12). Override per backend.
-DEFAULT_PRICES = {"in": 0.30, "cached": 0.006, "out": 1.20}
 
 
 async def _client():
@@ -51,19 +47,17 @@ async def submit(a) -> dict:
     inp = {"batch_id": a.batch_id, "manifest_uri": _manifest_uri(a.manifest), "recipe_version": rv,
            "shard_size": a.shard_size, "bag_window": a.bag_window, "shard_concurrency": a.shard_concurrency,
            "shards_per_run": a.shards_per_run, "review_wait_s": a.review_wait_s, "export": not a.no_export}
-    models=await deployments(spec)
+    model, judge = await models(spec)
     inp.update(actor=os.getenv("AAP_ACTOR","cli"),versioned=True, strict=True,
                project=os.getenv("AAP_PROJECT","default"),budget=getattr(a,"budget",None),
-               model_version=models[spec["model_alias"]].deployment,judge_version=models[spec["judge_alias"]].deployment)
+               model_version=model,judge_version=judge)
     return await start_batch(inp, wait=a.wait, retry=getattr(a,"retry_failed",False))
 
 
-async def deployment(spec):
-    return (await deployments(spec))[spec["model_alias"]].deployment
-
-
-async def deployments(spec):
-    from types import SimpleNamespace
+async def models(spec) -> tuple[str, str]:
+    """LiteLLM model names for the agent and the judge; fails unless the tools and both models are available."""
+    import openai
+    from temporalio.exceptions import ApplicationError
 
     from aap import llm
     from aap.tools import client as tools
@@ -71,28 +65,15 @@ async def deployments(spec):
         contract=await tools.specs(spec["tools"])
     if {fn["function"]["name"] for fn in contract}!=set(spec["tools"]):
         raise ValueError("Missing MCP tools")
-    pinned = os.getenv("AAP_MODEL_VERSION")
-    if not os.getenv("MODEL_GATEWAY_BASE_URL"):
-        if pinned:
-            return {spec["model_alias"]:SimpleNamespace(deployment=pinned),
-                    spec["judge_alias"]:SimpleNamespace(deployment=os.getenv("AAP_JUDGE_VERSION",pinned))}
-        raise ValueError("Configure MODEL_GATEWAY_BASE_URL or pin AAP_MODEL_VERSION")
-    async with asyncio.timeout(20):
-        models = {m.id:m for m in (await llm.client().models.list()).data}
-    for alias in (spec["model_alias"],spec["judge_alias"]):
-        if alias not in models:
-            raise ValueError(f"Unavailable model alias {alias}")
-    actual = getattr(models[spec["model_alias"]],"deployment",None)
-    if pinned and actual and pinned != actual:
-        raise ValueError("Configured model version does not match gateway")
-    if not actual and not pinned:
-        raise ValueError("Pin AAP_MODEL_VERSION for external gateways")
-    models[spec["model_alias"]].deployment=actual or pinned
-    judge=models[spec["judge_alias"]]
-    judge.deployment=getattr(judge,"deployment",None) or os.getenv("AAP_JUDGE_VERSION",pinned)
-    if not judge.deployment:
-        raise ValueError("Pin AAP_JUDGE_VERSION for external gateways")
-    return models
+    names = (os.getenv("AAP_MODEL_VERSION") or spec["model_alias"], os.getenv("AAP_JUDGE_VERSION") or spec["judge_alias"])
+    try:
+        async with asyncio.timeout(20):
+            served = {m.id for m in (await llm.client().models.list()).data}
+    except (openai.OpenAIError, ApplicationError, TimeoutError) as e:
+        raise ValueError(f"cannot list the models of LiteLLM: {e or 'timeout'}") from e
+    if missing := set(names) - served:
+        raise ValueError(f"LiteLLM does not serve {sorted(missing)}")
+    return names
 
 
 async def start_batch(inp, *, wait=False, retry=False, client=None):
@@ -204,17 +185,10 @@ def _stats(values: list[float]) -> dict:
 async def report(a) -> dict:
     from datetime import datetime
 
-    from aap import recipes, results
-
-    prices = {"in": a.price_in, "cached": a.price_cached, "out": a.price_out}
+    from aap import llm, recipes, results
 
     def tokens(r: dict, k: str) -> int:
         return sum((r["usage"].get(part) or {}).get(k, 0) for part in ("agent", "eval"))
-
-    def cost(r: dict) -> float:
-        cached = tokens(r, "cached_tokens")
-        return ((tokens(r, "prompt_tokens") - cached) * prices["in"] + cached * prices["cached"]
-                + tokens(r, "completion_tokens") * prices["out"]) / 1e6
 
     def counts(c: Counter) -> dict:
         return dict(sorted(c.items(), key=lambda kv: str(kv[0])))
@@ -232,7 +206,7 @@ async def report(a) -> dict:
         raise ValueError("Unknown delivery revision")
     records = (results.snapshot_records(a.batch_id,delivery) if delivery
                else results.batch_records(a.batch_id,a.recipe_version))
-    reused, simulated, unknown, reviewed = 0.0, 0.0, 0, 0
+    reused, unknown, reviewed = 0.0, 0, 0
     calls = []
     async for chunk in records:
         for r in chunk:
@@ -252,19 +226,12 @@ async def report(a) -> dict:
             for past in results.history(r):
                 if past.get("operation",{}).get("type") == "review":
                     continue
-                events = list(past.get("calls",[]))
-                judge = (past.get("evaluation") or {}).get("usage",{})
-                if judge.get("_details"):
-                    events.append({"phase":"judge",**judge["_details"]})
-                billed = (sum(e.get("cost_usd",0) for e in events)
-                          if any("cost_usd" in e for e in events) else cost(past))
                 if past.get("batch_id")==a.batch_id:
-                    total_cost += billed
-                    simulated += sum(e.get("simulation_usd",0) for e in events)
-                    unknown += int((past.get("error") or {}).get("type") == "UsageUnknown" or bool(judge.get("unknown")))
-                    calls.extend(events)
+                    total_cost += results.cost(past)
+                    unknown += past.get("unknown_calls",0)
+                    calls.extend(past.get("calls") or [])
                 else:
-                    reused += billed
+                    reused += results.cost(past)
             if r["status"] != "failed":
                 evidence_verified += bool(r.get("annotation") and not (evaluation.get("checks") or {}).get("evidence"))
                 beyond += any(t.get("phase")=="agent" and t["ok"] and t["tool"] != "get_bag_overview"
@@ -277,15 +244,6 @@ async def report(a) -> dict:
                 executed += 1
                 s, e = datetime.fromisoformat(r["started_at"]), datetime.fromisoformat(r["finished_at"])
                 start, end = min(start or s, s), max(end or e, e)
-    reconciliation=None
-    if getattr(a,"reconcile",False):
-        from aap import llm
-        journal=await llm.client().get("/billing/"+a.batch_id,cast_to=dict)
-        known={event.get("request_id") for event in calls}
-        recorded={event["request_id"] for event in journal["events"]}
-        reconciliation={"only_in_gateway":sorted(recorded-known),"only_in_results":sorted(known-recorded-{None}),
-                        "pending":journal["pending"],"gateway_usd":journal["cost_usd"],
-                        "difference_usd":round(journal["cost_usd"]-total_cost,8)}
     planned = (await asyncio.to_thread(results.batch_plan, a.batch_id))["n_tasks"]
     minutes = max((end - start).total_seconds() / 60, 1e-9) if executed else None
     return {
@@ -304,11 +262,11 @@ async def report(a) -> dict:
         "cost_usd": round(total_cost, 8), "cost_per_task_usd": round(total_cost / n, 8) if n else None,
         "cost_per_accepted_usd":total_cost/c["status"]["accepted"] if c["status"]["accepted"] else None,
         "review_rate":reviewed/n if n else None, "review_backlog":c["status"]["needs_review"],
-        "calls_by_backend":counts(Counter(e.get("backend","unmetered") for e in calls if not e.get("error"))),
+        "calls_by_model":counts(Counter(e.get("model") for e in calls if not e.get("error"))),
         "blocked_or_failed_calls":counts(Counter(e["error"] for e in calls if e.get("error"))),
-        "unknown_charges":unknown, "simulated_usd":simulated, "reused_usd":reused,
-        "reconciliation":reconciliation,"delivery":delivery,"call_count":sum(1 for e in calls if not e.get("error")),"retries":sum(e.get("attempt",1)-1 for e in calls),
-        "prices_usd_per_mtok": prices,
+        "unknown_calls":unknown, "reused_usd":reused,
+        "delivery":delivery,"call_count":sum(1 for e in calls if not e.get("error")),"retries":sum(e.get("attempt",1)-1 for e in calls),
+        "prices_usd_per_mtok": llm.price(),
     }
 
 
@@ -321,7 +279,7 @@ def _positive_int(value: str) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    passthrough = {"worker": "aap.worker", "tools": "aap.tools.mcp_server", "gateway": "aap.gateway.__main__",
+    passthrough = {"worker": "aap.worker", "tools": "aap.tools.mcp_server", 
                    "prep": "aap.prep.job","demo":"aap.demo","web":"aap.web","quality":"aap.quality"}
     if argv and argv[0] in passthrough:
         import importlib
@@ -366,12 +324,8 @@ def main(argv: list[str] | None = None) -> int:
     ex.add_argument("--recipe-version", required=True)
     rep = sub.add_parser("report", help="aggregate metrics for a batch")
     rep.add_argument("--revision",type=int)
-    rep.add_argument("--reconcile",action="store_true",help="Compare recorded charges with the current gateway journal")
     rep.add_argument("--batch-id", required=True)
     rep.add_argument("--recipe-version", required=True)
-    rep.add_argument("--price-in", type=float, default=DEFAULT_PRICES["in"])
-    rep.add_argument("--price-cached", type=float, default=DEFAULT_PRICES["cached"])
-    rep.add_argument("--price-out", type=float, default=DEFAULT_PRICES["out"])
     a = p.parse_args(argv)
     fn = {"submit": submit, "status": control, "pause": control, "resume": control, "review": review,
           "export": export, "report": report}[a.cmd]

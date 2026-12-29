@@ -3,13 +3,21 @@ const $=id=>document.getElementById(id);
 const esc=x=>String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const block=v=>`<pre>${esc(JSON.stringify(v,null,2))}</pre>`;
 const usd=n=>"$"+Number(n||0).toFixed(4);
-const names={running:"运行中",completed:"已结束",paused:"已暂停",agent:"取证中",evaluate:"评估中",commit:"提交中",queued:"排队中",failed:"失败",needs_review:"待复核",invalid:"无效",accepted:"已放行",rejected:"已驳回",undecidable:"无法判断",canceled:"已取消",published:"已发布",archived:"已归档",unavailable:"历史已过期",stale:"有新修订",ready:"待发布"};
+// state: [label, group, icon]. Groups are the segments of the progress bar; colour never stands alone.
+const STATES={accepted:["已放行","good","✓"],rejected:["已驳回","closed","✕"],undecidable:["无法判断","closed","?"],needs_review:["待复核","need","!"],held:["等你处理","need","❚❚"],pausing:["即将暂停","run","❚❚"],agent:["标注中","run","●"],evaluate:["评估中","run","●"],commit:["保存中","run","●"],done:["保存中","run","●"],queued:["排队中","wait","○"],failed:["失败","bad","✕"],invalid:["结论无效","bad","✕"],unresponsive:["等待 worker","bad","…"],
+  running:["运行中","run","●"],completed:["已结束","good","✓"],paused:["已暂停","need","❚❚"],canceled:["已取消","bad","✕"],terminated:["已终止","bad","✕"],timed_out:["超时","bad","✕"],published:["已发布","good","✓"],archived:["已归档","closed","▣"],unavailable:["历史已过期","closed","…"],stale:["有新修订","need","!"],ready:["待发布","need","!"]};
+const GROUPS={good:"已放行",closed:"已驳回 / 无法判断",need:"等你处理",run:"处理中",bad:"失败 / 无效",wait:"排队中"};
+const stateOf=s=>STATES[s]||[s,"closed",""];
+const names=new Proxy(STATES,{get:(t,k)=>t[k]?.[0]||k});
 const verbs={pause:"暂停",resume:"恢复运行",cancel:"取消批次",retry:"重试失败项",export:"重新对账",publish:"发布结果",withdraw:"撤回发布",ack:"确认消费",cleanup:"回收预览",archive:"回收并归档"};
-const badge=s=>`<span class="pill ${esc(s)}">${esc(names[s]||s)}</span>`;
+const badge=s=>`<span class="pill ${stateOf(s)[1]}"><i aria-hidden="true">${stateOf(s)[2]}</i> ${esc(stateOf(s)[0])}</span>`;
 const button=(op,kind="")=>`<button class="${kind}" data-op="${op}">${verbs[op]}</button>`;
 const status=b=>b.archived?"archived":b.published?"published":b.delivery?.ready?"ready":b.state;
 const stamp=()=>crypto.randomUUID();
-let cfg,batches=[],selected="",view,tab="members",filter="",page=0,timer,busy=false;
+let cfg,batches=[],selected="",view,tab="members",filter="",page=0,timer;
+// Polling must not disturb what is on screen: a node is written only when its content changed.
+const shown=new WeakMap();
+function put(node,html){if(shown.get(node)===html)return;shown.set(node,html);node.innerHTML=html;ticking(node)}
 const base=()=>"/batches/"+encodeURIComponent(selected);
 async function api(url,data) {
   const response=await fetch("/api"+url,data?{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)}:{});
@@ -29,7 +37,7 @@ function toast(message){
 window.addEventListener("unhandledrejection",e=>{e.preventDefault();toast(e.reason.message)});
 function renderList(){
   $("total").textContent=batches.length+" 个批次";
-  $("list").innerHTML=batches.filter(b=>b.id.includes($("search").value)).map(b=>`<button data-id="${esc(b.id)}" class="${b.id===selected?"selected":""}"><strong>${esc(b.id)}</strong><div class="row">${badge(status(b))}<small>${b.n} 个片段</small></div></button>`).join("")||'<p class="muted">暂无匹配批次</p>';
+  put($("list"),batches.filter(b=>b.id.includes($("search").value)).map(b=>`<button data-id="${esc(b.id)}" class="${b.id===selected?"selected":""}"><strong>${esc(b.id)}</strong><div class="row">${badge(status(b))}<small>${b.n} 个片段</small></div></button>`).join("")||'<p class="muted">暂无匹配批次</p>');
 }
 async function refresh(all=true){
   if(all){
@@ -43,10 +51,9 @@ async function refresh(all=true){
   }
   if(!selected) selected=batches[0]?.id||"";
   renderList();
-  if(!selected) {
-    $("detail").innerHTML=`<div class="empty"><svg viewBox="0 0 180 108"><rect x="10" y="7" width="160" height="94" rx="12" fill="#e6f4f1"/><path d="M10 58h160m-64 0 47 43H27l47-43" fill="#b0d6cb" stroke="#91c8ba"/><path d="M90 64v35" stroke="#fff" stroke-width="4" stroke-dasharray="6 5"/><rect x="61" y="25" width="60" height="45" rx="6" stroke="#077862" stroke-width="2" fill="none"/><path d="M72 60v-9l7-10h22l7 10v9z" fill="#077862"/></svg><h2>从一批候选片段开始</h2><p class="muted">${cfg.demo?"演示数据包含匀速、急刹、并线和信号缺测。提交后可查看补证、复核和发布过程。":"选择候选快照和配方，预检数据后提交。"}</p><button class="primary" data-new>新建批次</button></div>`;
-    return;
-  }
+  $("welcome").hidden=Boolean(selected);
+  $("detail").hidden=!selected;
+  if(!selected)return;
   const url=base();
   const b=await api(url+"?limit=500");
   while(selected===b.id && b.rows.length<b.matched){
@@ -58,49 +65,114 @@ async function refresh(all=true){
   view=b;
   render(b);
 }
-function render(b){
-  const c=b.counts,d=b.delivery,active=["paused","running"].includes(b.state),ready=d?.ready&&!b.stale;
-  const done=["accepted","needs_review","rejected","failed","invalid","undecidable"].reduce((n,k)=>n+(c[k]||0),0);
-  const metrics=[["已处理",done+" / "+b.n],["已放行",c.accepted||0],["待复核",c.needs_review||0],["失败 / 无效",(c.failed||0)+(c.invalid||0)],["新增费用",usd(b.cost)]];
-  const progress=Object.keys(c).filter(k=>["accepted","needs_review","rejected","failed","invalid","undecidable"].includes(k));
-  const cmds=active?button(b.state==="paused"?"resume":"pause")+button("cancel","danger"):
-    b.archived?"":(c.failed?button("retry"):"")+(b.state==="completed"?button("export"):"")+button("cleanup")+(ready&&d.revision!==b.published?.revision?button("publish","primary"):"");
-  $("detail").innerHTML=`<div class="row"><div class="line"><h2>${esc(b.id)}</h2>${badge(status(b))}${b.stale?badge("stale"):""}</div><div class="line">${cmds}</div></div>
-    <p class="sub">${esc(b.recipe)} · ${esc(b.model)}　/　${b.inputs} 行输入　/　${b.inputs-b.n} 行重复</p>
-    <div class="metrics">${metrics.map(([k,v])=>`<div><span>${k}</span><strong>${v}</strong></div>`).join("")}</div>
-    <div class="progress">${progress.map(k=>`<i class="${k}" style="width:${100*c[k]/b.n}%"></i>`).join("")}</div>
-    <div class="row"><small>${progress.map(k=>names[k]+" "+c[k]).join("　")||"正在派单"}</small><small>预算 ${usd(b.progress?.budget||b.budget)} · 重试 ${b.retries} 次${cfg.live?"":" · 模拟用量 "+usd(b.simulated)}</small></div>
-    ${b.state==="paused"?`<div class="notice warn">${b.progress.pause_reason==="budget"?"额度不足，请核对用量并提高预算后恢复。":"已停止派单，正在等待在途任务结束。"}</div>`:""}
-    ${b.stale?'<div class="notice warn">当前结果与最近快照有差异。重新对账后可发布新修订。</div>':""}
-    <nav>${[["members","片段与复核"],["results","交付与回收"],["history","运行记录"]].map(([k,v])=>`<button class="${tab===k?"selected":""}" data-tab="${k}">${v}</button>`).join("")}</nav>
-    <div id="panel"></div>`;
-  if(tab==="members") renderRows(b);
-  if(tab==="results") delivery(b);
-  if(tab==="history") $("panel").innerHTML=`<h4>操作记录</h4>${b.actions.map(a=>`<p>${new Date(a.time*1000).toLocaleString()}　${esc(verbs[a.action])}　${esc(a.actor)}</p>`).join("")||"暂无操作"}<details><summary>分次执行费用</summary>${block(b.rows.map(r=>({clip:r.clip,attempts:r.attempts})))}</details><details id="charges"><summary>网关账本与待核对请求</summary><div></div></details><details><summary>分片与任务队列</summary>${block(b.progress||b.state)}</details>`;
-  const section=$("charges");
-  if(section)section.ontoggle=()=>loadCharges(section);
+const liveState=l=>l.phase==="review"?"needs_review":l.phase==="agent"&&l.held?"pausing":l.phase;
+// One line on what is happening to a task right now.
+function doing(r){
+  const l=r.live;
+  if(!l)return r.state==="queued"?"等待派单":esc(r.annotation?.summary||(r.error?"失败："+r.error:"没有结论"));
+  if(l.phase==="unresponsive")return "没有 worker 响应，恢复后会自动接着做";
+  if(l.retry)return `第 ${l.retry.attempt} 次重试中：${esc(l.retry.reason)}`;
+  if(l.phase==="held")return l.step?`已在第 ${l.step+1} 步之前停下，等你给指令或接手`:"停在开始之前的检查点，等你给指令或接手";
+  if(l.phase==="review")return "agent 已提交结论，等你复核";
+  if(l.phase==="evaluate")return "正在核对证据和信号规则";
+  if(l.phase!=="agent")return "正在保存结果";
+  if(!l.max_steps)return "正在读取片段概览和关键画面";
+  if(l.held)return `第 ${l.step+1} 步结束后暂停`;
+  return `第 ${l.step+1} 步（最多 ${l.max_steps} 步）· 模型分析中`+(l.hints?" · 指令已送达":l.tools.length?" · 刚取回"+[...new Set(l.tools)].map(t=>TOOLS[t]||t).join("、"):"");
 }
-async function loadCharges(section){
-  if(!section.open)return;
-  const entries=await api(base()+"/billing");
-  section.querySelector("div").innerHTML=block(entries);
+const STAGES=["取证标注","自动评估","人工复核","保存"];
+function stages(l){
+  const at={agent:0,held:0,evaluate:1,review:2,commit:3,done:3}[l.phase]??0;
+  return `<span class="stages" role="img" aria-label="当前阶段：${STAGES[at]}" title="${STAGES.join(" → ")}">${STAGES.map((_,i)=>`<i class="${i<at?"past":i===at?"now":""}"></i>`).join("")}</span>`;
+}
+const picture=(b,r)=>`<img loading="lazy" alt="" src="/api${base()}/tasks/${encodeURIComponent(r.task)}/images/${encodeURIComponent(r.live.image)}">`;
+
+function render(b){
+  const d=b.delivery,active=["paused","running"].includes(b.state),ready=d?.ready&&!b.stale;
+  const cmds=active?button(b.state==="paused"?"resume":"pause")+button("cancel","danger"):
+    b.archived?"":(b.counts.failed?button("retry"):"")+(b.state==="completed"?button("export"):"")+button("cleanup")+(ready&&d.revision!==b.published?.revision?button("publish","primary"):"");
+  put($("top"),`<div class="row"><div class="line"><h2>${esc(b.id)}</h2>${badge(status(b))}${b.stale?badge("stale"):""}</div><div class="line">${cmds}</div></div>
+    <p class="sub">${esc(b.recipe)} · ${esc(b.model)}${cfg.simulated?"（离线模拟，不产生费用）":""}　/　${b.inputs} 行输入${b.inputs>b.n?`，其中 ${b.inputs-b.n} 行重复`:""}</p>
+    ${b.state==="paused"?`<div class="notice warn">${b.progress.pause_reason==="budget"?"剩余预算不够再开始一个片段，已停止派单。核对费用后提高预算并恢复。":"已停止派单，进行中的片段会继续做完。"}</div>`:""}
+    ${b.stale?'<div class="notice warn">当前结果与最近快照有差异。重新对账后可发布新修订。</div>':""}`);
+  guide(b);
+  board(b,active);
+  todo(b,active);
+  put($("tabs"),[["members","片段"],["results","交付与回收"],["history","运行记录"]].map(([k,v])=>`<button class="${tab===k?"selected":""}" data-tab="${k}">${v}</button>`).join(""));
+  if(tab==="members")renderRows(b);
+  if(tab==="results"&&!$("panel").querySelector("details[open]"))delivery(b);
+  if(tab==="history"&&!$("panel").querySelector("details[open]"))put($("panel"),`<h4>操作记录</h4>${b.actions.map(a=>`<p>${new Date(a.time*1000).toLocaleString("zh-CN",{hour12:false})}　${esc(verbs[a.action])}　${esc(a.actor)}</p>`).join("")||"暂无操作"}<details><summary>每个片段的历次执行与费用</summary>${block(b.rows.map(r=>({clip:r.clip,attempts:r.attempts})))}</details><details><summary>分片与任务队列</summary>${block(b.progress||b.state)}</details>`);
+}
+// Overall progress: how far, who has to act, how long, how much.
+function board(b,active){
+  const groups=Object.fromEntries(Object.keys(GROUPS).map(g=>[g,0]));
+  for(const [state,n] of Object.entries(b.counts))groups[stateOf(state)[1]]+=n;
+  const finished=b.rows.filter(r=>r.revision).length,shownGroups=Object.entries(groups).filter(([,n])=>n);
+  const budget=b.progress?.budget||b.budget,part=v=>Math.min(100,100*v/budget);
+  const elapsed=b.started_at?((b.closed_at?new Date(b.closed_at):new Date())-new Date(b.started_at))/1000:0;
+  const left=active&&!groups.need&&finished>=2&&finished<b.n?elapsed/finished*(b.n-finished):0;
+  put($("board"),`<div class="metrics">
+      <div><span>已完成</span><strong>${finished} / ${b.n}</strong><small>${Math.round(100*finished/b.n)}%</small></div>
+      <div class="${groups.need?"alert":""}"><span>等你处理</span><strong>${groups.need}</strong><small>${groups.need?"见下方列表":"暂时没有"}</small></div>
+      <div><span>${active?"已用时":"总用时"}</span><strong>${b.started_at?(active?`<span data-since="${esc(b.started_at)}"></span>`:seconds(elapsed)):"—"}</strong><small>${left?"按当前速度约还需 "+seconds(Math.ceil(left/10)*10):active&&groups.need?"等待人工的时间也计入":"&nbsp;"}</small></div>
+      <div><span>费用${budget?" / 预算":""}</span><strong>${usd(b.cost)}${budget?`<em> / $${budget}</em>`:""}</strong>
+        ${budget?`<div class="meter" role="meter" aria-valuemin="0" aria-valuemax="${budget}" aria-valuenow="${b.cost.toFixed(4)}" aria-label="已用预算"><i style="width:${part(b.cost)}%"></i><b style="width:${Math.max(0,part(b.cost+b.reserved)-part(b.cost))}%"></b></div>`:""}
+        <small>${b.reserved?`另为进行中的片段预留 ${usd(b.reserved)}`:b.unknown?`含 ${b.unknown} 次没有收到回复的调用，按上限计`:"&nbsp;"}</small></div></div>
+    <div class="progress" role="img" aria-label="${shownGroups.map(([g,n])=>GROUPS[g]+" "+n).join("，")}">${shownGroups.map(([g,n])=>`<i class="${g}" style="flex:${n}" title="${GROUPS[g]} ${n}"></i>`).join("")}</div>
+    <div class="legend">${shownGroups.map(([g,n])=>`<span><i class="${g}"></i>${GROUPS[g]} <b>${n}</b></span>`).join("")}</div>`);
+  document.title=(groups.need?`(${groups.need}) 等你处理 · `:"")+"AAP 标注工作台";
+}
+function todo(b,active){
+  const rows=b.archived?[]:b.rows.filter(r=>stateOf(r.state)[1]==="need");
+  $("todo").hidden=!rows.length&&!active;
+  put($("todo"),rows.length?`<h3>需要你处理</h3><div class="cards">${rows.slice(0,12).map(r=>`<article>
+      ${r.live?.image?picture(b,r):""}<div><div class="line"><strong>片段 ${esc(r.clip)}</strong>${badge(r.state)}</div>
+      <p>${doing(r)}</p>${r.live?.issues?.length?`<p class="issue">${esc(explain(r.live.issues[0]))}</p>`:""}
+      ${r.live?.until?`<small data-until="${esc(r.live.until)}" data-text="${r.state==="held"?" 后自动继续":" 后转为事后复核"}"></small>`:""}</div>
+      <button class="primary" data-task="${esc(r.task)}">${r.state==="held"?"去处理":"去复核"}</button></article>`).join("")}</div>${rows.length>12?`<small>还有 ${rows.length-12} 个，见下方列表</small>`:""}`
+    :'<p class="calm"><b>✓</b> 暂时没有等你处理的片段。标注中的片段也可以随时点开，暂停或给出指令。</p>');
 }
 function renderRows(b){
   const rows=b.rows.filter(r=>!filter||r.state===filter);
-  $("panel").innerHTML=`<div class="filters">${["",...Object.keys(b.counts)].map(s=>`<button data-filter="${esc(s)}" class="${filter===s?"selected":""}">${names[s]||"全部"} ${b.counts[s]||b.n}</button>`).join("")}</div>
-    <div class="scroll"><table><thead><tr><th>片段</th><th>状态</th><th>标注摘要 / 异常</th><th>调用</th><th>耗时</th><th></th></tr></thead><tbody>
-    ${rows.slice(page*15,(page+1)*15).map(r=>`<tr><td>${esc(r.clip)}<br><small>${esc(r.bag)}</small></td><td>${badge(r.state)}</td><td>${esc(r.annotation?.summary||r.error||"—")}${r.owner&&r.owner!==b.id?" · 复用":""}</td><td>${r.calls}</td><td>${r.elapsed?r.elapsed.toFixed(1)+" s":"—"}</td><td><button class="link" data-task="${esc(r.task)}" ${!r.revision&&r.state!=="needs_review"?"disabled":""}>${r.state==="needs_review"?"复核":"查看"} →</button></td></tr>`).join("")}</tbody></table></div>
-    ${rows.length>15?`<div class="actions"><button data-page="-1" ${page?"":"disabled"}>上一页</button>${page+1}<button data-page="1" ${rows.length>(page+1)*15?"":"disabled"}>下一页</button></div>`:""}`;
+  put($("panel"),`<div class="filters">${["",...Object.keys(b.counts)].map(s=>`<button data-filter="${esc(s)}" class="${filter===s?"selected":""}">${s?names[s]:"全部"} ${s?b.counts[s]:b.n}</button>`).join("")}</div>
+    <div class="scroll"><table><thead><tr><th>片段</th><th>状态</th><th>正在做什么 / 结论</th><th>用时</th><th>费用</th><th></th></tr></thead><tbody>
+    ${rows.slice(page*15,(page+1)*15).map(r=>`<tr class="${stateOf(r.state)[1]}"><td><div class="line">${r.live?.image?picture(b,r):""}<span>${esc(r.clip)}<br><small>${esc(r.bag)}</small></span></div></td>
+      <td>${badge(r.live?liveState(r.live):r.state)}${r.live?stages(r.live):""}</td>
+      <td class="now"><span class="clamp">${doing(r)}</span>${r.human?' <span class="tag">人工参与</span>':""}${r.owner&&r.owner!==b.id?' <span class="tag">复用</span>':""}</td>
+      <td>${r.live?.started_at?`<span data-since="${esc(r.live.started_at)}"></span>`:r.elapsed?seconds(r.elapsed):"—"}</td><td>${r.calls?usd(r.cost)+`<br><small>${r.calls} 次调用</small>`:"—"}</td>
+      <td><button class="${stateOf(r.state)[1]==="need"?"primary":"link"}" data-task="${esc(r.task)}" ${r.live||r.revision?"":"disabled"}>${{held:"处理",needs_review:"复核"}[r.state]||(r.live?"查看过程":"查看")}</button></td></tr>`).join("")}</tbody></table></div>
+    ${rows.length>15?`<div class="actions"><button data-page="-1" ${page?"":"disabled"}>上一页</button>${page+1}<button data-page="1" ${rows.length>(page+1)*15?"":"disabled"}>下一页</button></div>`:""}`);
 }
+// Demo walkthrough: one batch that needs a person twice, ticked off from the real state of its clips.
+const WALK="collab-";
+const guideHint=r=>selected.startsWith(WALK)&&r.clip==="C"?"轨迹工具的 y 轴向左为正：y 从 0 变到 -4 m 表示自车向右移动。请取 7–11 s 的侧视画面核对，再确定变道方向。":"";
+function guide(b){
+  $("guide").hidden=!cfg.demo||!b.id.startsWith(WALK)||Boolean(b.archived);
+  if($("guide").hidden)return;
+  const row=c=>b.rows.find(r=>r.clip===c)||{},C=row("C"),D=row("D");
+  const go=r=>["held","needs_review"].includes(r.state)?`<button class="primary small" data-task="${esc(r.task)}">打开片段 ${esc(r.clip)}</button>`:"";
+  const steps=[[["A","B","E"].every(c=>row(c).revision||row(c).state==="needs_review"),"看 agent 自动标注","片段 A、B、E 没有设检查点。点开任意一个，可以看到每一步的理由、取回的画面和费用。",""],
+    [Boolean(C.human),"给片段 C 一条指令","画面里前车向左漂，其实是自车向右变道。agent 单独做时常标错方向或漏标，所以让它先停下，由你提醒一句。",go(C)],
+    [Boolean(D.revision&&D.human),"接手片段 D","7–11 秒的车辆信号缺失，需要人来判断。查看画面和曲线，在表单里填写结论并提交。",go(D)],
+    [Boolean(b.published),"发布结果","全部片段处理完后，点右上角的“发布结果”。下游只会读到放行的标注。",b.delivery?.ready&&!b.stale&&!b.published?button("publish","primary small"):""]];
+  const now=steps.findIndex(s=>!s[0]);
+  put($("guide"),`<h3>人机协同演示</h3><ol>${steps.map(([done,title,text,action],i)=>`<li class="${done?"done":i===now||action?"now":""}"><b>${done?"✓":i+1}</b><div><strong>${title}</strong><p>${text}</p>${done?"":action}</div></li>`).join("")}</ol>`);
+}
+async function startWalk(){
+  const recipe=Object.keys(cfg.recipes)[0],id=WALK+Date.now().toString().slice(-8);
+  const b=await api("/batches",{batch_id:id,dataset:"driving.jsonl",recipe,hold:["C","D"],budget:1,concurrency:5,wait_s:900});
+  await pick(b.id);
+}
+async function pick(id){selected=id;tab="members";filter="";page=0;await refresh()}
 async function delivery(b){
   const data=await api(base()+"/receipts");
   const path=base();
   if(tab!=="results"||b.id!==selected)return;
-  $("panel").innerHTML=`<div class="notice">${b.published?`训练视图已发布 v${b.published.revision}，含 ${b.published.counts.accepted} 条放行标注。`:"仅完成对账且所有片段已处理的批次可以发布。训练视图仅包含放行项。"}</div>
+  put($("panel"),`<div class="notice">${b.published?`训练视图已发布 v${b.published.revision}，含 ${b.published.counts.accepted} 条放行标注。`:"仅完成对账且所有片段已处理的批次可以发布。训练视图仅包含放行项。"}</div>
     <div class="line">${b.published?`<a target="_blank" href="/api${base()}/results?training=true">读取训练结果 ↗</a>${button("ack")}${button("withdraw")}`:""}${!b.archived?button("cleanup"):"已归档"}</div>
     ${data.reverse().map(d=>`<div class="card"><div class="row"><strong>交付修订 v${d.revision} · ${d.rows} 条</strong><a target="_blank" href="/api${base()}/results?revision=${d.revision}">读取审计结果 ↗</a></div>
       <p>${Object.entries(d.counts).map(([k,n])=>names[k]+" "+n).join("　")}</p>
-      <code>${esc(d.table)}　/　${esc(d.snapshot_id)}</code><details><summary>完整回执</summary>${block(d)}</details>${d.revision>1?`<details><summary>与上一版比较</summary><div id="diff-${d.revision}"></div></details>`:""}</div>`).join("")}`;
+      <code>${esc(d.table)}　/　${esc(d.snapshot_id)}</code><details><summary>完整回执</summary>${block(d)}</details>${d.revision>1?`<details><summary>与上一版比较</summary><div id="diff-${d.revision}"></div></details>`:""}</div>`).join("")}`);
   for(const item of data){
     const node=$("diff-"+item.revision);
     if(!node)continue;
@@ -115,8 +187,9 @@ async function newBatch(){
   cfg=await api("/config");
   $("submit").reset();
   $("name").value="drive-"+Date.now().toString().slice(-8);
-  $("mode").textContent=cfg.project+" · "+(cfg.live?"实时推理 · "+cfg.region+" · 将产生费用":"离线演示 · 合成素材与模拟推理");
-  $("faultLabel").hidden=cfg.live;
+  $("mode").textContent=cfg.project+" · "+(cfg.simulated?"离线模拟模型，不产生费用":"通过 LiteLLM 调用真实模型，会产生费用")+(cfg.demo?" · 合成素材":"");
+  $("faultLabel").hidden=!cfg.demo;
+  if(cfg.demo)$("wait").value=900;
   $("dataset").innerHTML=cfg.datasets.map(k=>`<option value="${esc(k)}">${k==="missing-index.jsonl"?"模拟缺少 E 索引":esc(k)}</option>`).join("");
   if(cfg.datasets.includes("driving.jsonl"))$("dataset").value="driving.jsonl";
   $("recipe").innerHTML=Object.entries(cfg.recipes).map(([k,v])=>`<option value="${esc(k)}">${esc(v)} · ${esc(k)}</option>`).join("");
@@ -128,12 +201,12 @@ async function loadClips(){
   $("preview").textContent="选择片段后运行预检。";
   if(!$("dataset").value){$("preview").textContent="请先登记 JSONL 候选集。";return}
   const rows=await api("/datasets/"+encodeURIComponent($("dataset").value));
-  $("clips").innerHTML=[...new Map(rows.map(r=>[r.clip,r])).values()].map(r=>`<label><input type="checkbox" value="${esc(r.clip)}" checked> ${esc(r.clip)} · ${r.start_ns?esc(r.start_ns)+"–"+esc(r.end_ns):"整段"}</label>`).join("");
+  $("clips").innerHTML=[...new Map(rows.map(r=>[r.clip,r])).values()].map(r=>`<div><label><input type="checkbox" data-clip value="${esc(r.clip)}" checked> ${esc(r.clip)} · ${r.start_ns?esc(r.start_ns)+"–"+esc(r.end_ns):"整段"}</label><label class="hold"><input type="checkbox" data-hold value="${esc(r.clip)}"> 先停下等我</label></div>`).join("");
 }
 function formInput(){
-  const clips=[...document.querySelectorAll("#clips input:checked")].map(n=>n.value);
+  const checked=kind=>[...document.querySelectorAll(`#clips [data-${kind}]:checked`)].map(n=>n.value),clips=checked("clip");
   if(!clips.length)throw Error("请选择片段");
-  return {batch_id:$("name").value,dataset:$("dataset").value,recipe:$("recipe").value,clips,
+  return {batch_id:$("name").value,dataset:$("dataset").value,recipe:$("recipe").value,clips,hold:checked("hold").filter(c=>clips.includes(c)),
     budget:+$("budget").value,concurrency:+$("concurrency").value,wait_s:+$("wait").value,
     fault:$("fault").checked,policy:$("policy").value};
 }
@@ -143,15 +216,15 @@ $("submit").oninput=()=>{$("go").disabled=true;$("preview").textContent="设置�
 $("check").onclick=async()=>{
   if(!$("submit").reportValidity())return;
   const b=await api("/preflight",formInput());
-  $("preview").innerHTML=`<strong>${b.lines} 行输入 · ${b.count} 个片段 · ${b.duplicates} 行重复</strong><br>${esc(b.model)} · 最多 ${b.input_limit.toLocaleString()} 输入 tokens<br>${cfg.live?"":"模拟"}推理估算 ${b.agent_estimate_usd.map(usd).join(" – ")}，另计复评与重试。${b.issues.length?block(b.issues):""}<details><summary>样例来源与计价依据</summary>${b.preview_jpeg?`<img alt="候选片段首帧" style="max-width:100%" src="data:image/jpeg;base64,${b.preview_jpeg}">`:""}${block([b.sample,b.price])}</details>`;
+  $("preview").innerHTML=`<strong>${b.lines} 行输入 · ${b.count} 个片段 · ${b.duplicates} 行重复</strong><br>${esc(b.model)} · 最多 ${b.input_limit.toLocaleString()} 输入 tokens<br>费用上限 ${usd(b.ceiling_usd)}（每个片段都用满步数和输出时；含一次模型抽检）。${b.issues.length?block(b.issues):""}<details><summary>样例来源与计价依据</summary>${b.preview_jpeg?`<img alt="候选片段首帧" style="max-width:100%" src="data:image/jpeg;base64,${b.preview_jpeg}">`:""}${block([b.sample,b.price])}</details>`;
   $("go").disabled=b.issues.length>0;
 };
 $("submit").onsubmit=async ev=>{
   ev.preventDefault();
   $("go").disabled=true;
   const b=await api("/batches",formInput());
-  $("create").close(); selected=b.id;tab="members";filter="";page=0;
-  await refresh();
+  $("create").close();
+  await pick(b.id);
 };
 $("search").oninput=renderList;
 
@@ -179,121 +252,45 @@ async function operate(op){
     await refresh();
   };
 }
-async function inspect(task){
-  const root=base()+"/tasks/"+encodeURIComponent(task);
-  const r=await api(root);
-  const row=view.rows.find(v=>v.task===task);
-  const imgs=r.evidence.filter(e=>["bev","frame"].includes(e.kind)&&e.id).sort((a,b)=>a.t_s-b.t_s);
-  const src=e=>"/api"+root+"/images/"+encodeURIComponent(e.id);
-  const can=!view.archived && ["accepted","needs_review","rejected","undecidable"].includes(r.status);
-  const citations=Object.entries(r.citations||{}).map(([claim,id])=>{
-    const item=r.evidence.find(e=>e.id===id);
-    if(!item)return "";
-    const i=imgs.findIndex(e=>e.id===id);
-    return `<button ${i>=0?'data-i="'+i+'"':'data-t="'+(item.window_s?.[0]||0)+'"'}>${esc(claim)} · ${esc(item.camera||item.kind)}</button>`;
-  }).join("");
-  $("inspect").innerHTML=`<div class="row"><h2>片段 ${esc(row.clip)}　${badge(r.status)}</h2><button class="icon" data-close aria-label="关闭">×</button></div>
-    <p class="sub">${esc(row.bag)} · ${esc(r.duration_s)} s　/　修订 ${r.revision} · ${esc(row.trace)}</p>
-    <div class="viewer"><div>
-    <div class="screen">${imgs.length?'<img id="frame" alt="当前证据">':"无已展示图像"}</div>
-    <div class="thumbs">${imgs.map((e,i)=>`<button data-i="${i}"><img src="${src(e)}" alt="">${esc(e.camera||"BEV")} ${e.t_s}s</button>`).join("")}</div>
-    <input type="range" id="position" min="0" max="${r.duration_s||1}" step=".01" value="0" aria-label="传感器时间">
-    <div class="row"><strong id="clock"></strong><small id="sensor"></small></div>
-    <div class="plots"><div><h4>车速 · m/s</h4><canvas id="speed" width="750" height="220"></canvas></div>
-    <div><h4>轨迹 · m</h4><canvas id="path" width="240" height="220"></canvas></div></div>
-    <details><summary>工具与取证记录</summary>${block(r.tool_log)}${block(r.evidence)}</details>
-    <details><summary>原始定位、尝试与复核历史</summary>${block(r.source)}${block(r.history)}</details>
-    </div><div><h3>标注结论</h3><p>${esc(r.annotation?.summary)}</p>
-    <div class="line">${(r.annotation?.events||[]).map(v=>`<button data-t="${v.start_s}">${esc(v.type)} · ${v.start_s}–${v.end_s} s</button>`).join("")}</div>
-    <div class="notice">${esc(Object.values(r.evaluation?.checks||{}).flat().join(" · ")||row.error||"规则与证据检查通过")}</div>
-    <details><summary>逐项定位证据</summary><div class="line">${citations}</div></details>
-    <details><summary>引用这个任务的批次</summary>${block(r.affected)}</details>
-    <details><summary>评估规则与模型复评</summary>${block(r.evaluation)}</details>
-    <label>结构化标注<textarea rows="13" id="annotation" spellcheck="false" ${can?"":"readonly"}>${esc(JSON.stringify(r.annotation,null,2))}</textarea></label>
-    ${can?`<label>复核理由<input id="note" required maxlength="500"></label><div class="actions"><button data-decision="claim">领取</button><button data-decision="undecidable">无法判断</button><button class="danger" data-decision="reject">驳回</button><button class="primary" data-decision="accept">校验并放行</button></div>`:""}</div></div>`;
-  if(!$("review").open)$("review").showModal();
-  const plot=(id,arr,t,times)=>{
-    const canvas=$(id),g=canvas.getContext("2d"),w=canvas.width,h=canvas.height;
-    g.clearRect(0,0,w,h);
-    const pts=arr.filter(Boolean);
-    if(!pts.length)return;
-    const xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]),lo=Math.min(0,...ys),hi=Math.max(1,...ys);
-    const x=v=>12+(v-Math.min(...xs))*(w-24)/Math.max(1,Math.max(...xs)-Math.min(...xs));
-    const y=v=>h-18-(v-lo)*(h-36)/(hi-lo);
-    g.beginPath();g.strokeStyle="#008a73";g.lineWidth=4;
-    let start=true;
-    arr.forEach(p=>{if(!p){start=true;return}g[start?"moveTo":"lineTo"](x(p[0]),y(p[1]));start=false});
-    g.stroke();
-    const j=times.reduce((i,z,k)=>Math.abs(z-t)<Math.abs(times[i]-t)?k:i,0);
-    if(arr[j]){g.fillStyle="#17354c";g.beginPath();g.arc(x(arr[j][0]),y(arr[j][1]),8,0,Math.PI*2);g.fill()}
-    return j;
-  };
-  function position(t,i){
-    $("position").value=t;
-    $("clock").textContent=t.toFixed(2)+" s";
-    if(imgs.length){
-      if(i===undefined)i=imgs.reduce((k,img,j)=>Math.abs(img.t_s-t)<Math.abs(imgs[k].t_s-t)?j:k,0);
-      $("frame").src=src(imgs[i]);
-      document.querySelectorAll("[data-i]").forEach((el,k)=>el.classList.toggle("selected",i===k));
-    }
-    const sig=r.signals,pts=r.trajectory?.points;
-    if(sig){
-      const vals=sig.series.speed_mps;
-      const j=plot("speed",vals.map((v,k)=>v===null?null:[sig.t_s[k],v]),t,sig.t_s);
-      const kind=["缺测","插值","实测"][sig.quality?.speed_mps?.[j]]||"来源未标记";
-      $("sensor").textContent=kind+" · "+(vals[j]??"—")+" m/s";
-    }
-    if(pts)plot("path",pts.map(p=>[p.x,p.y]),t,pts.map(p=>p.t_s));
-  }
-  position(0);
-  $("position").oninput=e=>position(+e.target.value);
-  $("inspect").onclick=async ev=>{
-    const d=ev.target.closest("button")?.dataset;
-    if(!d)return;
-    if(d.i!==undefined)position(imgs[d.i].t_s,+d.i);
-    if(d.t!==undefined)position(+d.t);
-    if(d.decision){
-      const body={operation_id:stamp(),revision:r.revision,note:$("note").value};
-      if(d.decision!=="claim"&&!$("note").reportValidity())return;
-      if(d.decision==="accept")body.annotation=JSON.parse($("annotation").value);
-      try {
-        await api(base()+"/reviews/"+task+"/"+d.decision,body);
-      } catch(error) {
-        const latest=await api(root);
-        if(latest.revision!==r.revision){
-          await inspect(task);
-          toast("复核结果已更新，已载入最新修订。");
-          return;
-        }
-        throw error;
-      }
-      if(d.decision!=="claim"){$("review").close();await refresh()}
-      toast(d.decision==="claim"?"已领取，租约 15 分钟":"已保存复核决定");
-    }
-  };
-}
 document.addEventListener("click",async e=>{
   const el=e.target.closest("button");
   if(!el)return;
   const d=el.dataset;
   if("close" in d)el.closest("dialog").close();
   if("new" in d)newBatch();
-  if(d.id){selected=d.id;tab="members";filter="";page=0;await refresh(false)}
+  if("walk" in d){el.disabled=true;try{await startWalk()}finally{el.disabled=false}}
+  if(d.id)await pick(d.id);
   if(d.op)await operate(d.op);
   if(d.tab){tab=d.tab;render(view)}
   if(d.filter!==undefined){filter=d.filter;page=0;renderRows(view)}
   if(d.page){page+=+d.page;renderRows(view)}
-  if(d.task)await inspect(d.task);
+  if(d.task)await openTask(d.task);
 });
+// Elapsed times and countdowns tick between two polls.
+function ticking(root=document){
+  for(const n of root.querySelectorAll("[data-since]"))n.textContent=seconds(Math.max(0,Math.floor((Date.now()-new Date(n.dataset.since))/1000)));
+  for(const n of root.querySelectorAll("[data-until]"))n.textContent=seconds(Math.max(0,Math.floor((new Date(n.dataset.until)-Date.now())/1000)))+n.dataset.text;
+}
+let rounds=0;
+async function poll(){
+  const dialog=document.querySelector("dialog[open]"),active=["running","paused"].includes(view?.state);
+  try{
+    if(!document.hidden){
+      if(dialog===$("review")){if(task.data.live)await follow()}
+      else if(!dialog)await refresh(rounds++%5===0);
+      put($("connection"),`● ${cfg.simulated?"离线模拟":"已连接 LiteLLM 模型"}`);
+    }
+  }catch(error){
+    put($("connection"),'<span class="lost">● 与服务的连接中断，正在重试</span>');
+  }
+  setTimeout(poll,active&&view.n<=500?2000:5000);
+}
 async function init(){
   cfg=await api("/config");
-  $("connection").textContent=cfg.live?"● 实时推理":"● 离线演示";
   $("project").textContent=cfg.project;
+  document.querySelectorAll("[data-walk]").forEach(n=>n.hidden=!cfg.demo);
   await refresh();
-  setInterval(async()=>{
-    if(busy||document.hidden||document.querySelector("dialog[open],details[open]"))return;
-    busy=true;
-    try{await refresh()}finally{busy=false}
-  },5000);
+  setInterval(()=>ticking(),1000);
+  poll();
 }
 init();

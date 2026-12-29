@@ -4,6 +4,8 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AAP · 标注工作台</title>
 <link rel="stylesheet" href="/static/app.css">
+<script defer src="/static/form.js"></script>
+<script defer src="/static/task.js"></script>
 <script defer src="/static/app.js"></script>
 </head>
 <body>
@@ -14,12 +16,15 @@
 </div></header>
 <main class="wrap">
   <div class="heading"><div><p class="eyebrow">ANNOTATION PLATFORM</p><h1>标注任务</h1></div>
-  <button class="primary" id="new"><b>＋</b> 新建批次</button></div>
+  <div class="line"><button data-walk hidden>▶ 人机协同演示</button><button class="primary" id="new"><b>＋</b> 新建批次</button></div></div>
   <div class="columns">
     <aside><div class="row"><h3>批次列表</h3><small id="total"></small></div>
       <input type="search" id="search" placeholder="搜索批次" aria-label="搜索批次"><div id="list"></div>
     </aside>
-    <section id="detail" aria-live="polite"><p class="muted">正在读取批次…</p></section>
+    <section id="detail" hidden><div id="top"></div><div id="guide" hidden></div><div id="board"></div><div id="todo" aria-live="polite"></div><nav id="tabs"></nav><div id="panel"></div></section>
+    <section id="welcome"><div class="empty"><svg viewBox="0 0 180 108" aria-hidden="true"><rect x="10" y="7" width="160" height="94" rx="12" fill="#e6f4f1"/><path d="M10 58h160m-64 0 47 43H27l47-43" fill="#b0d6cb" stroke="#91c8ba"/><path d="M90 64v35" stroke="#fff" stroke-width="4" stroke-dasharray="6 5"/><rect x="61" y="25" width="60" height="45" rx="6" stroke="#077862" stroke-width="2" fill="none"/><path d="M72 60v-9l7-10h22l7 10v9z" fill="#077862"/></svg>
+      <h2>从一批候选片段开始</h2><p class="muted">agent 自动取证、标注和自查；你可以随时查看过程、暂停、给指令或接手。</p>
+      <div class="line center"><button class="primary" data-walk hidden>▶ 人机协同演示</button><button data-new>新建批次</button></div></div></section>
   </div>
 </main>
 <dialog id="create"><form id="submit">
@@ -29,10 +34,10 @@
     <label>批次名称<input id="name" required pattern="[a-zA-Z0-9][a-zA-Z0-9_.+\-]{0,95}"></label>
     <label>数据快照<select id="dataset"></select></label>
     <label class="wide">标注配方<select id="recipe"></select></label>
-    <div class="wide"><h4>候选片段</h4><div id="clips"></div></div>
+    <div class="wide"><h4>候选片段</h4><small>勾选“先停下等我”，agent 会在开始分析前等你给指令或接手（最多 1 小时，期间占用一个并发名额）。</small><div id="clips"></div></div>
     <label>每个分片并发数<input id="concurrency" type="number" min="1" max="64" value="4" required></label>
     <label>批次预算（美元）<input id="budget" type="number" min="0.0001" step="0.0001" max="300" value="1" required></label>
-    <label>工作流等待复核（秒）<input id="wait" type="number" min="0" max="3600" value="0" required></label>
+    <label>未通过自动评估时，等你复核（秒）<input id="wait" type="number" min="0" max="3600" value="0" required></label>
     <label>交付策略<select id="policy"><option value="manual">人工确认后发布</option><option value="automatic">全部对账通过后自动发布</option></select></label>
   </div>
   <label id="faultLabel"><input type="checkbox" id="fault"> 演示最后一个片段的索引读取失败</label>

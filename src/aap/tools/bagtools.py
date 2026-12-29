@@ -225,6 +225,19 @@ def get_frames(bag_id: str, camera: str, start_s: float | None = None, end_s: fl
     return {"camera": camera, "window_s": [lo, hi], "frames_in_window": len(stamps), "frames": frames}
 
 
+def nearest_frame(bag_id: str, camera: str, t_s: float) -> dict:
+    """The frame closest to t_s, for people who browse a clip (not a tool of the agent)."""
+    m = manifest(bag_id)
+    if camera not in m["cameras"]:
+        raise ToolError(f"camera {camera!r} not in bag; available: {m['cameras']}")
+    t0 = m["start_ns"]
+    stamps, _sizes = frame_stamps(m.get("physical_id", bag_id), m, camera, t0, t0 + int(m["duration_s"] * 1e9))
+    if not stamps:
+        raise ToolError(f"no frames for camera {camera!r}")
+    at = (min(stamps, key=lambda s: abs(s - t0 - t_s * 1e9)) - t0) / 1e9
+    return get_frames(bag_id, camera, at - 0.0005, at + 0.0005, max_frames=1)["frames"][0]
+
+
 _BEV_COLORS = np.array([[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]], float)
 
 
