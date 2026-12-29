@@ -8,6 +8,7 @@ import os
 import time
 import uuid
 from collections import Counter
+from datetime import timedelta
 from pathlib import Path
 from typing import Annotated
 
@@ -20,7 +21,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from temporalio.service import RPCError, RPCStatusCode
 
-from aap import candidates, cli, evaluator, llm, quality, recipes, results, storage, traffic
+from aap import activities, budget, candidates, cli, llm, quality, recipes, results, storage, stub, traffic
 from aap.tools import bagtools
 
 ASSETS = Path(__file__).with_name("static")
@@ -38,6 +39,7 @@ class Submission(BaseModel):
     wait_s: int = Field(default=0, ge=0, le=3600)
     scenario: str | None = Field(default=None, pattern=ID)
     fault: bool = False
+    hold: list[str] = []   # clips that wait for a person before the first model turn
     policy: str = Field(default="manual", pattern="^(automatic|manual)$")
     submission_key: str | None = Field(default=None, pattern=ID)
 
@@ -100,10 +102,12 @@ async def describe(client, batch):
     handle = client.get_workflow_handle("batch/" + batch)
     try:
         info = await handle.describe()
+        times = {"started_at": info.start_time.isoformat(),
+                 "closed_at": info.close_time.isoformat() if info.close_time else None}
         if info.status.name == "RUNNING":
             progress = await handle.query("progress")
-            return {"state": "paused" if progress["paused"] else "running", "progress": progress}
-        return {"state": info.status.name.lower()}
+            return {**times, "state": "paused" if progress["paused"] else "running", "progress": progress}
+        return {**times, "state": info.status.name.lower()}
     except RPCError as exc:
         if exc.status != RPCStatusCode.NOT_FOUND:
             raise
@@ -116,9 +120,13 @@ def publication(batch):
         return results.receipt(batch, pointer["revision"])
 
 
-async def task_record(client, plan, task):
+def check_member(plan, task):
     if not any(m["task_id"] == task for m in members(plan)):
         raise HTTPException(404, "Unknown member")
+
+
+async def task_record(client, plan, task):
+    check_member(plan, task)
     rv = plan["recipe_version"]
     r = await results.current(rv, task)
     if r and r["status"] != "failed":
@@ -137,43 +145,66 @@ async def task_record(client, plan, task):
     return r
 
 
-def _row(m, r, batch):
-    attempts = list(results.history(r)) if r else []
-    executions = [
-        item
-        for item in attempts
-        if item.get("operation", {}).get("type") == "execution" and item.get("batch_id") == batch
+async def live_tasks(client, plan, progress) -> dict[str, dict]:
+    """BagWorkflow.live of every task the batch is working on now, plus what an activity is being retried for."""
+
+    async def progress_of(shard):
+        try:
+            return (await client.get_workflow_handle(shard).query("progress"))["active"]
+        except RPCError as exc:
+            if exc.status != RPCStatusCode.NOT_FOUND:
+                raise
+            return []
+
+    async def live(task):
+        handle = client.get_workflow_handle(f"bag/{plan['recipe_version']}/{task}")
+        try:
+            view = await handle.query("live", rpc_timeout=timedelta(seconds=5))
+            pending = (await handle.describe()).raw_description.pending_activities
+        except RPCError as exc:
+            if exc.status == RPCStatusCode.NOT_FOUND:
+                return None
+            return {"phase": "unresponsive", "interventions": 0}   # no agent worker answers: the task waits for one
+        failing = next((a for a in pending if a.attempt > 1 and a.HasField("last_failure")), None)
+        return {**view, "retry": failing and {"attempt": failing.attempt, "reason": failing.last_failure.message[:200]}}
+
+    shards = await asyncio.gather(*map(progress_of, progress["running_shards"]))
+    active = [task for shard in shards for task in shard]
+    return {task: view for task, view in zip(active, await asyncio.gather(*map(live, active))) if view}
+
+
+def _row(m, r, batch, live):
+    runs = [
+        h
+        for h in (results.history(r) if r else [])
+        if h.get("operation", {}).get("type") == "execution" and h.get("batch_id") == batch
     ]
-    calls = [call for item in executions for call in item.get("calls", [])]
-    for item in executions:
-        judge = (item.get("evaluation") or {}).get("usage", {}).get("_details")
-        if judge:
-            calls.append(judge)
+    calls = [c for h in runs for c in h.get("calls", [])]
+    if live and live["phase"] != "done" and (not r or r["status"] == "failed"):
+        state = {"review": "needs_review"}.get(live["phase"], live["phase"])
+    else:
+        live, state = None, r["status"] if r else "queued"
     return {
         "task": m["task_id"],
         "clip": m["source"].get("clip_id", m["bag_id"]),
         "bag": m["source"].get("bag_id", m["bag_id"]),
         "lines": m["lines"],
-        "state": r["status"] if r else "queued",
-        "revision": (r or {}).get("revision", 0),
+        "state": state,
+        "live": live,
+        "revision": 0 if live else (r or {}).get("revision", 0),
         "trace": (r or {}).get("trace_id"),
         "owner": (r or {}).get("batch_id"),
         "annotation": (r or {}).get("annotation"),
         "error": ((r or {}).get("error") or {}).get("type"),
         "elapsed": (r or {}).get("elapsed_s"),
+        "human": bool(live["interventions"] if live else (r or {}).get("review") or (r or {}).get("interventions")),
         "attempts": [
-            {
-                "status": e["status"],
-                "run": e.get("run_id"),
-                "started_at": e.get("started_at"),
-                "agent_usd": sum(c.get("cost_usd", 0) for c in e.get("calls", [])),
-                "simulation_usd": sum(c.get("simulation_usd", 0) for c in e.get("calls", [])),
-            }
-            for e in reversed(executions)
+            {"status": h["status"], "run": h.get("run_id"), "started_at": h.get("started_at"), "usd": results.cost(h)}
+            for h in reversed(runs)
         ],
-        "calls": sum(1 for call in calls if not call.get("error")),
-        "cost": sum(c.get("cost_usd", 0) for c in calls),
-        "simulated": sum(c.get("simulation_usd", 0) for c in calls),
+        "calls": sum(1 for c in calls if not c.get("error")) + (live or {}).get("calls", 0),
+        "cost": sum(results.cost(h) for h in runs) + (live or {}).get("cost_usd", 0),
+        "unknown": sum(h.get("unknown_calls", 0) for h in runs),
         "retries": sum(c.get("attempt", 1) - 1 for c in calls),
     }
 
@@ -196,36 +227,21 @@ async def overview(client, plan, details=False):
     }
     if not details:
         return info
-    records = {
-        r["task_id"]: r async for group in results.batch_records(batch, plan["recipe_version"]) for r in group
-    }
-    rows = []
-    for member in members(plan):
-        task = member["task_id"]
-        r = records.get(task)
-        row = _row(member, r, batch)
-        if status["state"] in ("running", "paused") and (not r or r["status"] == "failed"):
-            h = client.get_workflow_handle(f"bag/{plan['recipe_version']}/{task}")
-            try:
-                if (await h.describe()).status.name == "RUNNING":
-                    phase = await h.query("phase")
-                    row["state"] = "needs_review" if phase == "review" else phase
-                    row["revision"] = 0
-            except RPCError as exc:
-                if exc.status != RPCStatusCode.NOT_FOUND:
-                    raise
-        rows.append(row)
-    revisions = [
-        [r["artifact"] for r in group] async for group in results.batch_records(batch, plan["recipe_version"])
-    ]
+    # Live state first: a task that commits in between then shows its result instead of vanishing.
+    live = await live_tasks(client, plan, status["progress"]) if "progress" in status else {}
+    groups = [group async for group in results.batch_records(batch, plan["recipe_version"])]
+    records = {r["task_id"]: r for group in groups for r in group}
+    revisions = [[r["artifact"] for r in group] for group in groups]
+    rows = [_row(m, records.get(m["task_id"]), batch, live.get(m["task_id"])) for m in members(plan)]
     ops = storage.listdir(prefix + "/actions")
     return {
         **info,
         "rows": rows,
         "counts": dict(Counter(r["state"] for r in rows)),
         "cost": sum(r["cost"] for r in rows),
-        "simulated": sum(r["simulated"] for r in rows),
+        "reserved": sum(((budget.state(batch) or {}).get("pending") or {}).values()),
         "retries": sum(r["retries"] for r in rows),
+        "unknown": sum(r["unknown"] for r in rows),
         "stale": bool(info["delivery"] and results.digest(revisions) != info["delivery"]["digest"]),
         "actions": sorted(
             [results.read_json(prefix + "/actions/" + name) for name in ops],
@@ -235,7 +251,7 @@ async def overview(client, plan, details=False):
     }
 
 
-def create_app(client=None, *, demo=False, live=True):
+def create_app(client=None, *, demo=False):
     project = storage.check_id(os.environ["AAP_PROJECT"])
     app = FastAPI(title="AAP", docs_url=None, redoc_url=None)
     if demo:
@@ -246,7 +262,7 @@ def create_app(client=None, *, demo=False, live=True):
     catalog = recipes.load_all()
     if demo:
         catalog = {rv: s for rv, s in catalog.items() if s["name"] == "scene-event-tagging"}
-    region = os.getenv("AAP_MODEL_REGION", "local") if live else "local"
+    region = os.getenv("AAP_MODEL_REGION", "local")
 
     async def temporal():
         nonlocal client
@@ -288,7 +304,7 @@ def create_app(client=None, *, demo=False, live=True):
                 return JSONResponse({"code": "access_denied"}, 403)
         request.state.actor = actor
         response = await next_handler(request)
-        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Cache-Control", "no-store")
         if response.status_code in (403, 404):
             audit(actor, "resource_denied", request.method)
         return response
@@ -329,8 +345,8 @@ def create_app(client=None, *, demo=False, live=True):
         return {
             "project": project,
             "demo": demo,
-            "live": live,
             "region": region,
+            "simulated": os.getenv("AAP_MODEL_VERSION") == stub.MODEL,
             "datasets": datasets,
             "recipes": {k: s["name"] for k, s in catalog.items()},
         }
@@ -348,21 +364,17 @@ def create_app(client=None, *, demo=False, live=True):
         ]
 
     async def check(body):
-        if not os.getenv("MODEL_GATEWAY_BASE_URL"):
-            raise ValueError("Web submissions require a configured model gateway")
         if body.recipe not in catalog:
             raise ValueError("Recipe unavailable")
-        if body.fault and (not demo or live):
-            raise ValueError("Failure injection is available only in offline demo")
+        if body.fault and not demo:
+            raise ValueError("Failure injection is available only in the demo")
         spec = catalog[body.recipe]
-        models = await cli.deployments(spec)
-        meta = models[spec["model_alias"]]
-        model = meta.deployment
-        if live and (not getattr(meta, "price", {}).get("input") or not getattr(meta, "deployment", None)):
-            raise ValueError("Metered gateway with declared prices required")
+        model, judge = await cli.models(spec)
         rows = [r for r in visible(body.dataset) if not body.clips or r["clip_id"] in body.clips]
         if not rows or set(body.clips) - {r["clip_id"] for r in rows}:
             raise ValueError("Empty or incomplete selection")
+        if set(body.hold) - {r["clip_id"] for r in rows}:
+            raise ValueError("Checkpoints must be among the selected clips")
         if demo and body.dataset == "driving.jsonl":
             for row in rows:
                 row["replica"] = body.scenario or body.batch_id
@@ -405,31 +417,19 @@ def create_app(client=None, *, demo=False, live=True):
                 unique[member["task_id"]] = source
             except (KeyError, ValueError, bagtools.ToolError) as exc:
                 issues.append({"clip": row.get("clip_id"), "reason": str(exc)})
-        price = getattr(meta, "price", {})
-        limits = spec["budget"]
         total = len(unique)
-        upper = (
-            total
-            * (
-                limits["max_input_tokens"] * price.get("input", 0)
-                + (limits["max_steps"] + limits["retry_extra_steps"])
-                * limits["max_output_tokens"]
-                * price.get("output", 0)
-            )
-            / 1e6
-        )
         return {
             "model": model,
-            "judge": models[spec["judge_alias"]].deployment,
+            "judge": judge,
             "count": total,
             "lines": len(rows),
             "duplicates": len(rows) - total - len(issues),
             "issues": issues,
             "sample": next(iter(unique.values()), None),
             "preview_jpeg": sample_image,
-            "price": price,
-            "input_limit": total * limits["max_input_tokens"],
-            "agent_estimate_usd": [0, round(upper, 6)],
+            "price": llm.price(),
+            "input_limit": total * spec["budget"]["max_input_tokens"],
+            "ceiling_usd": round(total * llm.task_ceiling(spec), 6),
         }, rows
 
     @app.post("/api/preflight")
@@ -480,6 +480,7 @@ def create_app(client=None, *, demo=False, live=True):
                 "bag_window": body.concurrency,
                 "review_wait_s": body.wait_s,
                 "fault": body.fault,
+                "hold": body.hold,
             }
             put(binding, {"identity": identity, "input": inp})
             await cli.start_batch(inp, client=await temporal())
@@ -533,11 +534,6 @@ def create_app(client=None, *, demo=False, live=True):
             for k in sorted(old.keys() | new.keys())
             if old.get(k) != new.get(k)
         ]
-
-    @app.get("/api/batches/{batch}/billing")
-    async def billing(batch: str):
-        project_plan(batch, project)
-        return await llm.client().get("/billing/" + batch, cast_to=dict)
 
     @app.get("/api/batches/{batch}/receipts")
     async def receipts(batch: str):
@@ -648,9 +644,34 @@ def create_app(client=None, *, demo=False, live=True):
         return record
 
     @app.get("/api/batches/{batch}/tasks/{task}")
-    async def task_view(batch: str, task: str):
+    async def task_view(batch: str, task: str, progress: bool = False):
+        """The whole task; `progress` leaves out what does not change while the task runs."""
         plan = project_plan(batch, project)
         r = await task_record(await temporal(), plan, task)
+        view = {
+            "citations": r.get("evidence_ids") or (r.get("evaluation") or {}).get("evidence_ids", {}),
+            "evidence": [{k: v for k, v in e.items() if k != "uri"} for e in r["evidence"]],
+            **{
+                k: r.get(k)
+                for k in (
+                    "revision",
+                    "status",
+                    "annotation",
+                    "evaluation",
+                    "tool_log",
+                    "calls",
+                    "interventions",
+                    "live",
+                    "review",
+                    "error",
+                    "errors",
+                    "source",
+                    "duration_s",
+                )
+            },
+        }
+        if progress:
+            return view
         bag = r["bag_id"]
         m = bagtools.manifest(bag)
         sensors = {}
@@ -678,24 +699,30 @@ def create_app(client=None, *, demo=False, live=True):
             ):
                 affected.append(other)
         return {
-            "affected": affected,
-            "citations": r.get("evidence_ids") or (r.get("evaluation") or {}).get("evidence_ids", {}),
-            **{
-                k: r.get(k)
-                for k in (
-                    "revision",
-                    "status",
-                    "annotation",
-                    "evaluation",
-                    "tool_log",
-                    "source",
-                    "duration_s",
-                )
-            },
+            **view,
             **sensors,
+            "affected": affected,
             "history": history,
-            "evidence": [{k: v for k, v in e.items() if k != "uri"} for e in r["evidence"]],
+            # The plan is stored with sorted keys; a form should follow the order of the recipe.
+            "schema": catalog.get(plan["recipe_version"], plan["recipe"])["schema"],
+            "cameras": m["cameras"] + (["bev"] if m["has_lidar"] else []),
         }
+
+    @app.get("/api/batches/{batch}/tasks/{task}/look")
+    async def look(batch: str, task: str, camera: str, t_s: float = Query(ge=0)):
+        """The image closest to t_s, whether or not the agent fetched it: a reviewer can look anywhere."""
+        plan = project_plan(batch, project)
+        member = next((m for m in members(plan) if m["task_id"] == task), None)
+        if not member:
+            raise HTTPException(404, "Unknown member")
+        try:
+            item = await asyncio.to_thread(
+                *((bagtools.get_lidar_bev, member["bag_id"], t_s) if camera == "bev"
+                  else (bagtools.nearest_frame, member["bag_id"], camera, t_s)))
+        except bagtools.ToolError as exc:
+            raise ValueError(str(exc)) from exc
+        jpeg = await asyncio.to_thread(storage.read_bytes, item["uri"])
+        return {"camera": camera, "t_s": item["t_s"], "jpeg": base64.b64encode(jpeg).decode()}
 
     @app.get("/api/batches/{batch}/tasks/{task}/images/{item}")
     async def image(batch: str, task: str, item: str):
@@ -704,7 +731,9 @@ def create_app(client=None, *, demo=False, live=True):
         for e in record.get("evidence", []):
             if e.get("id") == item and e.get("kind") in ("bev", "frame"):
                 return Response(
-                    await asyncio.to_thread(storage.read_bytes, e["uri"]), media_type="image/jpeg"
+                    await asyncio.to_thread(storage.read_bytes, e["uri"]),
+                    media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"},   # the id is a content hash
                 )
         raise HTTPException(404, "Unknown evidence")
 
@@ -713,7 +742,8 @@ def create_app(client=None, *, demo=False, live=True):
         plan = project_plan(batch, project)
         actor = request.state.actor
         rv = plan["recipe_version"]
-        r = await task_record(await temporal(), plan, task)
+        check_member(plan, task)
+        h = (await temporal()).get_workflow_handle(f"bag/{rv}/{task}")
         lease = storage.uri("leases", rv, task + ".json")
         async with results.locked("claim/" + rv + "/" + task):
             claim = results.read_json(lease, {})
@@ -725,6 +755,19 @@ def create_app(client=None, *, demo=False, live=True):
                 claim = {"actor": actor, "until": time.time() + 900, "batch": batch}
                 put(lease, claim)
                 return claim
+            if action in ("hold", "release", "hint"):
+                if action == "hint" and not body.note.strip():
+                    raise ValueError("An instruction needs text")
+                command = {"action": action, "note": body.note, "actor": actor, "operation_id": body.operation_id}
+                try:
+                    await h.signal("intervene", command)
+                except RPCError as exc:
+                    if exc.status != RPCStatusCode.NOT_FOUND:
+                        raise
+                    raise ValueError("Task is not running") from exc
+                audit(actor, action, batch, task=task)
+                return {"status": "sent"}
+            r = await task_record(await temporal(), plan, task)
             if (
                 action not in ("accept", "reject", "undecidable")
                 or body.revision is None
@@ -751,14 +794,15 @@ def create_app(client=None, *, demo=False, live=True):
                     return {"status": r["status"], "revision": r["revision"]}
                 if r["revision"] != 0:
                     raise ValueError("Review window closed. Reload before applying a new decision")
+                if r["status"] not in ("held", "needs_review"):
+                    raise ValueError("Pause the task before taking it over")
                 if decision["accept"]:
                     decision["annotation"] = body.annotation or r["annotation"]
-                    errors = await asyncio.to_thread(
-                        evaluator.validate_review, plan["recipe"], {**r, "annotation": decision["annotation"]}
-                    )
-                    if errors:
-                        raise ValueError(", ".join(errors[:5]))
-                h = (await temporal()).get_workflow_handle(f"bag/{rv}/{task}")
+                    if not decision["annotation"]:
+                        raise ValueError("Taking over needs an annotation")
+                    checked = await activities.validate_decision({**r, "annotation": decision["annotation"]})
+                    if checked["errors"]:
+                        raise ValueError(", ".join(checked["errors"][:5]))
                 await h.signal("review_decision", decision)
                 await asyncio.wait_for(h.result(), 60)
                 saved = await results.current(rv, task)
@@ -811,10 +855,6 @@ def create_app(client=None, *, demo=False, live=True):
             elif active:
                 raise ValueError("Wait for all tasks to close")
             elif action == "retry":
-                for member in members(plan):
-                    row = await results.current(plan["recipe_version"], member["task_id"])
-                    if row and row["status"] == "failed" and row["error"]["type"] == "UsageUnknown":
-                        raise ValueError("Reconcile uncertain model charges before retry")
                 inp = results.read_json(
                     storage.uri("submissions", plan["parameters"]["submission_key"] + ".json")
                 )["input"]

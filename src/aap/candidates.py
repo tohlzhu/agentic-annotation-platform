@@ -140,7 +140,6 @@ def resolve(line: str, config: dict, *, materialize: bool = True) -> dict:
             config["project"],
             config.get("recipe_digest"),
             config.get("judge_version"),
-            config.get("budget"),
         ]
     )
     task = line

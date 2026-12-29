@@ -13,9 +13,7 @@ dependencies = [
   "openai",
   "fastapi",
   "uvicorn",
-  "httpx",
-  "azure-identity",
-  "prometheus-client",
+  "httpx2",   # the transport of the openai client: its errors tell "not sent" from "no answer"
   "mcap",
   "mcap-protobuf-support",
   "foxglove-schemas-protobuf",

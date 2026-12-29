@@ -7,7 +7,7 @@ import json
 
 from temporalio import activity
 
-from aap import evaluator, recipes, results, storage
+from aap import budget, evaluator, llm, recipes, results, storage
 
 
 async def freeze(inp: dict) -> dict:
@@ -37,7 +37,7 @@ async def freeze(inp: dict) -> dict:
         raise ValueError("Empty manifest")
     size = inp["shard_size"]
     parameters = {k:inp[k] for k in ("shard_size","bag_window","shard_concurrency","shards_per_run",
-                  "review_wait_s","export","actor","fault","policy","submission_key") if k in inp}
+                  "review_wait_s","export","actor","fault","policy","submission_key","hold") if k in inp}
     key = results.digest([config,parameters,lines])
     async with results.locked(prefix):
         saved = results.read_json(prefix+"/plan.json")
@@ -80,6 +80,9 @@ async def freeze(inp: dict) -> dict:
         members = list(rows.values())
         if inp.get("fault"):
             members[-1]["fault"] = "missing_index"
+        for member in members:
+            if member["source"].get("clip_id") in inp.get("hold", []):
+                member["hold"] = True   # stop before the first model turn and wait for a person
         frozen = results.digest(members)
         shard_prefix = prefix+"/"+frozen
         hashes = []
@@ -116,9 +119,7 @@ async def load_shard(target: str) -> list:
     records = {r["task_id"]: r for r in await results.records_for(config["recipe_version"], group)}
     for member in group:
         r = records.get(member["task_id"])
-        if r and r["status"]=="failed" and (r.get("error") or {}).get("type")=="UsageUnknown":
-            member["unsettled"] = True
-        elif r and r["status"] != "failed":
+        if r and r["status"] != "failed":
             member["reusable"] = True
     return group
 
@@ -136,6 +137,7 @@ async def await_result(inp: dict) -> str:
         record = await results.current(inp["recipe_version"], inp["task_id"])
         if not record or record.get("source_key") != inp.get("source_key"):
             raise ValueError("Owner closed without a matching result")
+        await budget.settle(inp["batch_id"], inp["task_id"], 0)   # the owner's batch paid for it
         return "failed" if record["status"] == "failed" else "already_done"
     return "waiting"
 
@@ -146,33 +148,31 @@ async def evaluate_annotation(inp: dict) -> dict:
     evaluation = evaluator.evaluate(inp.get("recipe") or recipes.get(inp["recipe_version"]), inp["task_id"], inp["bag_id"],
                                     inp["annotation"], inp["evidence"], inp["attempt"],
                                     run_id=f"{info.workflow_id}/{info.workflow_run_id}",
-                                    source=inp.get("source",{}),aap_batch=inp.get("batch_id"),aap_limit=inp.get("budget"),
-                                    aap_model=inp.get("judge_version"))
-    return await _heartbeat_while(evaluation)
+                                    source=inp.get("source"), judge_model=inp.get("judge_version"))
+    return await llm.heartbeat_while(evaluation)
 
 
-async def _heartbeat_while(coro, every_s: float = 10.0):
-    """Heartbeat every `every_s` while `coro` runs, so the activity's heartbeat timeout can be much shorter than
-    a judge call. Calls that finish sooner (most evaluations) send no heartbeat and add no load on Temporal."""
-    task = asyncio.ensure_future(coro)
-    try:
-        while not (await asyncio.wait({task}, timeout=every_s))[0]:
-            activity.heartbeat()
-        return task.result()
-    finally:
-        task.cancel()
+@activity.defn
+async def reserve_budget(inp: dict) -> str:
+    plan = await asyncio.to_thread(results.batch_plan, inp["batch_id"])
+    return await budget.reserve(inp["batch_id"], inp["task_id"], llm.task_ceiling(plan["recipe"]), inp["limit"])
 
 
 @activity.defn
 async def commit_result(record: dict) -> dict:
     if record.get("review",None) and record["status"]=="accepted" and record.get("recipe"):
         record["evidence_ids"]=evaluator.evidence_ids(record["recipe"],record["annotation"],record["evidence"])
-    return await results.commit(record)
+    record.update(await asyncio.to_thread(llm.close_run, record["trace_id"]))
+    out = await results.commit(record)
+    if record["batch_id"]:
+        await budget.settle(record["batch_id"], record["task_id"], results.cost(record))
+    await asyncio.to_thread(llm.close_run, record["trace_id"], delete=True)
+    return out
 
 
 @activity.defn
 async def export_batch(inp: dict) -> dict:
-    delivery = await _heartbeat_while(results.export_batch(inp["batch_id"],inp["recipe_version"]))
+    delivery = await llm.heartbeat_while(results.export_batch(inp["batch_id"],inp["recipe_version"]))
     plan = results.batch_plan(inp["batch_id"])
     if delivery["ready"] and plan["parameters"].get("policy") == "automatic":
         await results.publish(inp["batch_id"],delivery["revision"],plan["parameters"]["actor"])
@@ -180,9 +180,12 @@ async def export_batch(inp: dict) -> dict:
 
 
 @activity.defn
-async def validate_decision(record: dict) -> list[str]:
-    return await asyncio.to_thread(evaluator.validate_review,record["recipe"],record)
+async def validate_decision(record: dict) -> dict:
+    """{"errors", "evidence"}: evidence is what the reviewer cites beyond the agent's own."""
+    extra = await asyncio.to_thread(evaluator.cited_beyond, record["recipe"], record)
+    candidate = {**record, "evidence": [*record["evidence"], *extra]}
+    return {"errors": await asyncio.to_thread(evaluator.validate_review, record["recipe"], candidate), "evidence": extra}
 
 
-EVAL_ACTIVITIES = [evaluate_annotation,validate_decision]
-IO_ACTIVITIES = [await_result, plan_shards, load_shard, commit_result, export_batch]
+EVAL_ACTIVITIES = [evaluate_annotation]
+IO_ACTIVITIES = [await_result, plan_shards, load_shard, reserve_budget, validate_decision, commit_result, export_batch]

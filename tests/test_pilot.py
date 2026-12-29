@@ -5,7 +5,7 @@ import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2
 import jwt
 import pytest
 from conftest import RECIPES_DIR, make_bag
@@ -182,8 +182,8 @@ async def test_project_and_publish_roles(lake, monkeypatch):
             {"project": project, "clip_id": "sample", "bag_id": "b"},
         )
     web.put(results.batch_prefix("private") + "/plan.json", {"project": "other"})
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=web.create_app()), base_url="http://test"
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=web.create_app()), base_url="http://test"
     ) as c:
         assert (await c.get("/api/config")).status_code == 401
         assert (await c.get("/api/config", headers=auth("aap.other.reader"))).status_code == 403
@@ -199,6 +199,10 @@ async def test_project_and_publish_roles(lake, monkeypatch):
             "policy": "automatic",
         }
         assert (await c.post("/api/batches", headers=auth("aap.test.operator"), json=body)).status_code == 403
+        hold = "/api/batches/private/reviews/t/hold"      # stepping in is for reviewers
+        body = {"operation_id": "one"}
+        assert (await c.post(hold, headers=auth("aap.test.operator"), json=body)).status_code == 403
+        assert (await c.post(hold, headers=auth("aap.test.reviewer"), json=body)).status_code == 404
     assert len(list((lake / "audit").glob("*.json"))) >= 4
 
 
@@ -249,12 +253,12 @@ async def test_first_limit_is_separate_from_billable_calls(lake):
             "run_id": "two",
             "status": "needs_review",
             "error": None,
-            "calls": [{"backend": "mock", "cost_usd": 0, "simulation_usd": 0.01, "calls": 1}],
+            "calls": [{"model": "m", "cost_usd": 0.01, "calls": 1}],
+            "unknown_calls": 1,
+            "unknown_usd": 0.02,
         }
     )
-    report = await cli.report(
-        SimpleNamespace(batch_id="report", recipe_version=rv, price_in=0.3, price_out=1.2, price_cached=0.006)
-    )
+    report = await cli.report(SimpleNamespace(batch_id="report", recipe_version=rv))
     assert report["call_count"] == 1
     assert report["blocked_or_failed_calls"] == {"BudgetExhausted": 1}
-    assert report["simulated_usd"] == 0.01 and report["cost_usd"] == 0
+    assert report["cost_usd"] == pytest.approx(0.03) and report["unknown_calls"] == 1

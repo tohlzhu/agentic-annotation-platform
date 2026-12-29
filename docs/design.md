@@ -1,6 +1,6 @@
 # Agentic Data Processing & Annotation Platform：架构设计
 
-> 状态：v0.3。v0.1 已评审通过；v0.2 补充 PoC 实施中的设计差异（§7.7），实验结果见 [poc-report.md](poc-report.md)；v0.3（2026-12-06）按代码审查修订（§7.8）
+> 状态：v0.3。v0.1 已评审通过；v0.2 补充 PoC 实施中的设计差异（§7.7），实验结果见 [poc-report.md](poc-report.md)；v0.3（2026-12-06）按代码审查修订（§7.8）；v0.4（2026-12-29）改用 LiteLLM 并加入人机协同（§7.9）
 > 日期：2026-12-04
 > 适用场景：自动驾驶多模态数据（rosbag / MCAP）的大规模、智能体驱动的数据处理与自动标注
 > 版本号、价格和产品状态均为撰写当日核对的公开信息，可能变化；落地时以锁文件和实测为准。
@@ -39,7 +39,8 @@
 | Agent 逻辑 | **LangGraph** + Temporal 官方集成 `temporalio-langgraph` | 单个 bag 内的多轮推理状态机；模型节点和工具节点作为 Temporal activity 执行，崩溃后从事件历史恢复，已完成的步骤不重做 |
 | 工具 | **MCP**（Model Context Protocol）服务 | 统一的 bag 证据访问接口；按时间窗随机读取 MCAP，不下载整包 |
 | 数据处理 | **Ray Data on KubeRay** | bag 解码、统一转换为 MCAP、建索引（帧／LiDAR 时间戳、车辆信号） |
-| 模型接入 | **OpenAI 兼容模型网关**（本项目自带的薄网关，可整体替换为 LiteLLM 等） | 别名路由、Entra 认证、限流、Retry-After、计量、预算闸门 |
+| 模型接入 | **LiteLLM**（OpenAI Chat Completions） | 路由、上游认证、限流。计费、批次预算和中断重试由平台负责（§5.4） |
+| 人工介入 | 工作台（FastAPI + 原生 JS） | 实时进展、检查点、暂停、指令、接手、复核（§5.9） |
 | 状态存储 | **PostgreSQL**（CloudNativePG） | Temporal 持久化与可见性、运行台账、结果索引、Iceberg catalog |
 | 结果交付 | 对象存储 + **Apache Iceberg** | 按 `(bag_id, recipe_version)` 幂等提交；批量导出 Iceberg 表 |
 | 可观测性 | **Langfuse** + OpenTelemetry | 每个 bag 一条 trace；token、工具、证据可回看（PoC 实现了 OpenTelemetry 导出，未部署 Langfuse，见 §5.7） |
@@ -56,7 +57,7 @@
 - 故障恢复不丢不重；
 - 吞吐能逼近模型配额；
 - 编排层可扩展到百万级（用空跑压测外推）；
-- 模型网关可替换。
+- 模型服务可替换。
 
 **标注准确率不是本期目标。**
 
@@ -91,18 +92,18 @@
 | 百万级批跑、断点续跑、暂停／恢复 | Temporal 三级工作流；continue-as-new；signal 控制 | §4.3 |
 | agent 多轮推理可恢复、可回放 | LangGraph 图经 `temporalio-langgraph` 运行在 BagWorkflow 中，每个模型／工具节点是一个 activity | ADR-2、§5.3 |
 | 动态取证 | MCP 工具服务：帧、点云 BEV、信号、轨迹 | §5.2 |
-| 模型可替换、未来接客户网关 | OpenAI 兼容契约 + 模型别名；网关可整体替换 | §5.4 |
+| 模型可替换 | OpenAI 兼容契约；模型名在配方中，实际路由在 LiteLLM | §5.4 |
+| 直观看到进展、人工中途接入 | 工作台读取工作流的实时查询；人的操作是对任务工作流的 signal | §5.9 |
 | 结果可信 | 独立评估器（schema、证据核对、规则、LLM judge），低置信转人工 | §5.5 |
 | 幂等交付、版本化重跑 | `(bag_id, recipe_version)` 主键 upsert；Iceberg 批量导出 | §5.6 |
-| 监控、调试、成本 | Langfuse trace + 运行台账 + 网关计量 | §5.7 |
-| IDC 与 Azure 同构 | 差异只放在存储 URI／凭据、模型网关、身份绑定三处 | §4.5 |
+| 监控、调试、成本 | Langfuse trace + 运行台账 + 每次调用的用量 | §5.7 |
+| IDC 与 Azure 同构 | 差异只放在存储 URI／凭据、LiteLLM 地址、身份绑定三处 | §4.5 |
 
 ### 1.4 约束
 
 - **开源可自托管：** 许可证需允许商业自托管；避免 SSPL、BSL 这类限制性许可作为核心依赖。
-- **模型侧（PoC）：**
-  - 使用 Microsoft Foundry 上的 `DeepSeek-V4.1-Flash` 部署（Global Standard，5M TPM／5,000 RPM）。
-  - 该资源**禁用 key 认证**，只能用 Entra ID token。
+- **模型侧：**
+  - 使用 LiteLLM 上的 `FW-DeepSeek-V4.1-Flash-1214`。PoC（§7）用的是 Microsoft Foundry 上的 `DeepSeek-V4.1-Flash`，经自建网关访问。
   - 平台代码不得耦合任何一家模型服务的认证方式。
 - **数据合规：** 自动驾驶数据含人脸、车牌和地理位置。Global 部署可能跨区域处理数据，生产落地前需做合规评估或脱敏。PoC 只使用公开数据集。
 
@@ -131,7 +132,7 @@
 6. **业务队列与资源队列分离。**
    - Temporal task queue 决定"什么任务该跑"。
    - K8s／Kueue／Ray 决定"在哪跑、用多少资源"。
-   - 模型网关决定"以多快的速度调模型"。
+   - LiteLLM 决定"以多快的速度调模型"。
 7. **用最少组件证明可行性。** PoC 不部署与核心论证无关的组件。
 
 ---
@@ -149,7 +150,7 @@
 | 工具协议 | MCP Python SDK `mcp`（Streamable HTTP） | MIT | 2.3.0（协议 2026-07-28，兼容 2025-11-25 客户端） | 自定义 REST | 采用 |
 | 分布式数据处理 | Ray／Ray Data + KubeRay | Apache-2.0 | Ray 2.60.1；KubeRay 1.8.0（已进入 CNCF Sandbox，仓库迁至 `kuberay-project`） | Spark（客户现有，用于结构化 ETL） | 采用 |
 | bag 格式 | MCAP（`mcap`、`mcap-ros2-support`）；`rosbags` 用于 ROS1／ROS2 转换 | MIT；Apache-2.0 | mcap 1.7.0；mcap-ros2-support 0.7.0；rosbags 0.11.11 | ROS 2 SQLite3 | 采用（统一转换为 MCAP，不依赖 ROS 运行时） |
-| 模型网关 | 自带 OpenAI 兼容薄网关 | 本项目 | — | LiteLLM 1.112.1、agentgateway 1.8.1、Agent Router 1.3.0（原 Envoy AI Gateway） | PoC 采用自带网关；生产可替换（ADR-4） |
+| 模型代理 | LiteLLM | MIT（`enterprise/` 目录除外） | 由使用方提供 | agentgateway 1.8.1、Agent Router 1.3.0（原 Envoy AI Gateway） | 采用（ADR-4） |
 | 关系存储 | PostgreSQL + CloudNativePG | Apache-2.0 | 实施时取最新稳定版 | 云托管 PostgreSQL | 采用 |
 | 结果湖 | Apache Iceberg（PyIceberg，SQL catalog on PostgreSQL） | Apache-2.0 | pyiceberg 0.12.0（仍为 0.x） | Delta Lake、Lance | 采用 |
 | 可观测性 | Langfuse（自托管 Helm）+ OpenTelemetry | MIT（`ee/` 目录除外） | Server 4.93.0；Python SDK 5.3.0；chart 2.3.2 | MLflow 3、Arize Phoenix（ELv2） | 采用 |
@@ -206,28 +207,22 @@
 - 工具返回的帧、BEV 图写入对象存储并返回 URI。agent runtime 构造模型消息时再按需内联。这样事件历史和 trace 中只保存引用。
 - 同一套 MCP 工具后续可直接挂到其他 agent 框架或 IDE 类客户端，复用性好。
 
-**ADR-4 模型接入只依赖 OpenAI Chat Completions 契约和模型别名。**
+**ADR-4 模型统一经 LiteLLM 调用，平台不再自带网关。**（v0.4 修订）
 
-- agent 代码只认 `MODEL_GATEWAY_BASE_URL` 和 `annotator-vlm`、`judge-llm` 这样的别名，不感知背后是 Foundry、LiteLLM 还是自托管 vLLM。
-- **PoC 自带薄网关，原因：**
-  - Foundry 禁用 key，需要统一换取 Entra token（包括跨租户场景）；
-  - 需要一个全局限流和预算闸门来保护实验预算。
-- **替换为客户 LiteLLM 时：** 只改 base URL、凭据和别名映射，agent 代码不变（§5.4）。PoC 中安排一次实测替换。
-- **可替换的开源网关（已核对文档）：**
-
-  | 网关 | 对接 Azure 的方式 |
-  |---|---|
-  | LiteLLM | `azure/` provider 支持 `enable_azure_ad_token_refresh`，即 DefaultAzureCredential／Workload Identity。实测该 DeepSeek 部署能在经典 deployments 路径上应答，因此 LiteLLM 可以直接接入 |
-  | agentgateway（Linux Foundation，Apache-2.0） | 文档说明支持 Foundry 的托管身份认证 |
-  | Agent Router（原 Envoy AI Gateway） | 支持 Entra 短期 token |
-
+- 平台只依赖 OpenAI Chat Completions 契约，用 `LITELLM_BASE_URL` 和 `LITELLM_API_KEY` 访问代理。模型名写在配方里，对应 LiteLLM 的 `model_name`。
+- **为什么去掉自建网关：** 它存在的理由是 PoC 需要直接向 Foundry 换取 Entra token，并保护实验预算。现在认证、路由、限流都由 LiteLLM 完成，再留一层只会增加一个故障点和一套账本。
+- **平台自己保留的部分：**
+  - 中断重试和调用日志：只有平台知道一次调用属于哪个任务，也只有它能在 worker 被杀后找回已收到的回答；
+  - 批次预算：在任务开始前预留，避免任务做到一半被截断；
+  - 费用计算：LiteLLM 不一定知道每个部署的单价。
+- **代价：** 平台的预算按批次控制，不管跨批次总额。总额上限在 LiteLLM 的 key 上设置。
 - **LiteLLM 供应链风险：** 2026 年发生过两次供应链投毒：
   - 3 月：PyPI 1.82.7／1.82.8。
   - 10 月：1.107.0，且 Docker Hub／GHCR 上的 `latest` 等镜像标签同时中招。恶意代码在任何 Python 进程启动时执行，用于窃取云和 K8s 凭据。
   - 客户自管 LiteLLM 时须做到：
     - 按镜像摘要固定版本，禁用 `latest`；
     - 用 cosign 验签（自 v1.111.0-dev.3 起提供）；
-    - 网关进程只持有最小权限身份。
+    - 代理进程只持有最小权限身份。
 
 **ADR-5 统一转换为 MCAP，预处理用 Ray Data。**
 
@@ -276,7 +271,7 @@
 | Volcano／Kueue | 推迟 | PoC 无 GPU 工作负载；接入点是 Ray 的 GPU worker 和自托管 VLM |
 | Agent Sandbox（gVisor／Kata） | 推迟 | PoC 的工具都是受控的只读服务，不让模型执行任意代码。后续增加 `run_python` 类工具时再接入 |
 | Kafka | 不选 | Temporal 已承担任务分发与可靠执行；客户已有 Kafka 时可作为事件出口 |
-| Redis | 平台不使用 | 网关在 PoC 中单副本运行，用进程内限流；多副本时再引入共享限流存储。Langfuse chart 自带的 Valkey 仅供 Langfuse 内部使用 |
+| Redis | 平台不使用 | Langfuse chart 自带的 Valkey 仅供 Langfuse 内部使用 |
 | CVAT／Label Studio、FiftyOne | 推迟 | 人工复核以 Temporal signal 和 CLI 表达，后续可对接 |
 | Keycloak、SPIFFE、OPA | 推迟 | PoC 用 K8s ServiceAccount、Workload Identity 和 NetworkPolicy 保证最小权限 |
 
@@ -313,9 +308,9 @@ flowchart LR
     TOOLS["MCP bag-tools"]
   end
 
-  GW["Model Gateway<br/>OpenAI 兼容 + 别名"]
-  M1["Foundry 模型<br/>Entra ID"]
-  M2["客户 LiteLLM / vLLM"]
+  UI["工作台<br/>进展 / 人工介入 / 交付"]
+  GW["LiteLLM"]
+  M1["FW-DeepSeek-V4.1-Flash-1214<br/>或其他模型"]
 
   EXT -->|start batch| TMP
   TMP -->|RayJob| RAY
@@ -327,7 +322,7 @@ flowchart LR
   AW -->|chat.completions| GW
   EV -->|chat.completions| GW
   GW --> M1
-  GW -.可替换.-> M2
+  UI <-->|query / signal| TMP
   TMP -->|commit| RES --> LAKE
   REC -.recipe_version.-> TMP
   AW -.OTel.-> LF
@@ -344,7 +339,7 @@ sequenceDiagram
   participant BW as BagWorkflow（LangGraph 图）
   participant AW as Agent activities
   participant T as MCP bag-tools
-  participant G as Model Gateway
+  participant G as LiteLLM
   participant EV as Evaluator activity
   participant DB as PostgreSQL / 对象存储
 
@@ -353,6 +348,7 @@ sequenceDiagram
   AW->>T: get_bag_overview + 初始关键帧
   T-->>AW: 摘要 + 帧 URI
   loop 直到提交或预算用尽（预算判断为 workflow 节点）
+    Note over BW: gate 节点：有人暂停时在这里等，<br/>最多 1 小时；指令在这里交给模型
     BW->>AW: call_model 节点（activity）
     AW->>G: chat.completions（URI 解析为图像 + tools）
     G-->>AW: tool_calls 或 submit_annotation
@@ -394,15 +390,16 @@ sequenceDiagram
 | `eval` | 运行评估器 | — |
 | `io` | 提交与导出 | — |
 
-每个 worker 用 `max_concurrent_activities` 控制在途量，模型网关做全局限流兜底。
+每个 worker 用 `max_concurrent_activities` 控制在途量，LiteLLM 做全局限流兜底。
 
 **控制面操作：**
 
 | 操作 | 实现方式 |
 |---|---|
-| 暂停、恢复 | 向 `BatchWorkflow` 发 signal（`aap pause`／`aap resume`）；网关预算耗尽时批次自动暂停，在网关侧调整预算后恢复 |
+| 暂停、恢复 | 向 `BatchWorkflow` 发 signal（`aap pause`／`aap resume`）；批次预算不够开始下一个任务时自动暂停，提高预算后恢复 |
 | 查看进度 | `query`，或在 Temporal 可见性中按搜索属性查询 |
-| 处理人工复核 | `aap review`：等待中的 `BagWorkflow` 收到 signal；已提交为 needs_review 的结果直接更新台账，之后用 `aap export` 重新导出批次 |
+| 任务运行中介入 | 工作台向 `BagWorkflow` 发 signal `intervene`：暂停、继续、指令（§5.9） |
+| 处理人工复核 | 工作台或 `aap review`：等待中的 `BagWorkflow` 收到 signal；已提交为 needs_review 的结果直接更新台账，之后用 `aap export` 重新导出批次 |
 
 ### 4.4 三类状态与存储
 
@@ -424,6 +421,8 @@ index/{bag_id}/lidar.parquet            LiDAR 帧时间戳
 index/{bag_id}/signals.parquet          车辆信号（降采样）
 derived/{bag_id}/...                    工具生成的帧、BEV 图（可再生成）
 results/{recipe_version}/{bag_id}.json  幂等结果对象
+calls/{trace_id}/{activity_id}.json     在途任务的模型调用日志，提交结果时汇总并删除
+manifests/batches/{batch}/spend.json    批次预算：已花费与预留
 lake/                                   Iceberg warehouse
 ```
 
@@ -439,7 +438,7 @@ flowchart TB
     C4["Langfuse"]
     C5["Agent / Eval Worker"]
     C6["MCP bag-tools"]
-    C7["Model Gateway 或 LiteLLM"]
+    C7["LiteLLM"]
   end
 
   subgraph IDC["客户 IDC"]
@@ -453,7 +452,7 @@ flowchart TB
   subgraph AZ["Azure"]
     A1["AKS"]
     A2["Blob Storage / ADLS Gen2<br/>仅 Entra 认证"]
-    A3["Foundry 模型<br/>经网关，Entra ID"]
+    A3["Foundry 等模型服务"]
     A4["Azure Container Registry"]
     A5["Workload Identity"]
   end
@@ -469,8 +468,8 @@ flowchart TB
    - 凭据提供方：IDC 用 S3 凭据，Azure 用 Workload Identity。
    - 代码通过 fsspec 统一访问。
 2. **模型：**
-   - 网关的南向后端：Azure 是 Foundry（Entra），IDC 是 vLLM 或客户的 LiteLLM。
-   - 别名不变。
+   - 平台只配置 LiteLLM 地址。LiteLLM 的上游在 Azure 可以是 Foundry，在 IDC 可以是 vLLM。
+   - 模型名不变。
 3. **身份：** ServiceAccount 与云身份的绑定方式。
 
 **托管服务替换路线（可选）：** 不改变上层代码的前提下，以下组件可按需换成托管服务：
@@ -479,10 +478,11 @@ flowchart TB
 |---|---|
 | CloudNativePG | Azure Database for PostgreSQL |
 | 自管 Temporal | Temporal Cloud |
-| 自带网关 | APIM AI Gateway |
 | Langfuse | Azure Monitor／Foundry Observability |
 
 ### 4.6 PoC 部署拓扑（Azure 实验环境）
+
+> 本节记录 PoC 当时的部署。图中的 Model Gateway 和下文的跨租户身份、回退方案属于已移除的自建网关；现在 worker 直接访问 LiteLLM（§5.4）。
 
 ```mermaid
 flowchart LR
@@ -572,9 +572,9 @@ flowchart LR
 
 ```yaml
 name: scene-event-tagging
-version: 0.1.1
-model_alias: annotator-vlm
-judge_alias: judge-llm
+version: 0.3.0
+model_alias: FW-DeepSeek-V4.1-Flash-1214   # LiteLLM 的 model_name
+judge_alias: FW-DeepSeek-V4.1-Flash-1214
 tools: [get_bag_overview, get_frames, get_lidar_bev, get_vehicle_signals, get_ego_trajectory]
 budget: {max_steps: 6, max_images: 24, max_input_tokens: 80000}
 output_schema: schema.json
@@ -591,9 +591,11 @@ rules:   # L2 规则，按时间段声明的 type 选取
 ```mermaid
 stateDiagram-v2
   [*] --> observe: overview + 初始关键帧
-  observe --> reason
+  observe --> gate
+  gate --> reason: 无人干预，或收到指令 / 继续
+  gate --> [*]: 人接手标注
   reason --> act: tool_calls
-  act --> reason: 证据 URI + 摘要
+  act --> gate: 证据 URI + 摘要
   reason --> finalize: submit_annotation
   reason --> finalize: 预算用尽（强制提交）
   finalize --> repair: schema 不合法（最多 1 次）
@@ -606,7 +608,8 @@ stateDiagram-v2
 | 节点 | `execute_in` | 内容 | 重试 |
 |---|---|---|---|
 | `observe` | activity | 调 MCP：bag 概览 + 初始关键帧 URI | Temporal RetryPolicy |
-| `call_model` | activity | 把证据 URI 解析为图像，调网关 | Temporal RetryPolicy；预算耗尽、400 类错误设为不可重试 |
+| `gate` | workflow | 每次模型调用之前：有人暂停就等待，有指令就作为用户消息交给模型 | 不需要 |
+| `call_model` | activity | 把证据 URI 解析为图像，调 LiteLLM | 见 §5.4；400 类错误不重试 |
 | `call_tools` | activity | 执行模型请求的 MCP 工具 | Temporal RetryPolicy |
 | `route`、`finalize` | workflow | 预算判断、schema 校验、分支选择；纯确定性逻辑 | 不需要 |
 
@@ -625,81 +628,45 @@ stateDiagram-v2
 - 图状态（即 activity 的输入／输出 payload，会写入 Temporal 事件历史）中只保存消息文本和证据 URI，不保存图像字节。单个 payload 目标小于 512 KB（Temporal 警告阈值），硬上限 2 MB。
 - 预算在图内执行，不依赖模型自觉停止。
 
-### 5.4 模型网关接口（可替换设计）
+### 5.4 模型接入：LiteLLM
 
-**目标：** agent 和评估器与"谁提供模型、如何认证"彻底解耦。PoC 用 Foundry 上的 DeepSeek；之后切到客户 LiteLLM 或自托管 vLLM 时，不改平台代码。
+实现见 [src/aap/llm.py](../src/aap/llm.py) 和 [src/aap/budget.py](../src/aap/budget.py)。
 
 ```mermaid
 flowchart LR
-  subgraph Client["平台代码（不变）"]
-    A["Agent / Evaluator<br/>OpenAI SDK"]
-  end
-  A -->|"POST /v1/chat/completions<br/>model = annotator-vlm"| GW
-  subgraph GW["Model Gateway（可整体替换）"]
-    R["别名路由"] --> L["限流<br/>TPM / RPM / 并发"] --> B["预算闸门"] --> Rt["重试<br/>Retry-After + 退避"]
-    M["计量与 OTel"]
-  end
-  Rt -->|"Entra token<br/>DefaultAzureCredential"| F["Foundry /openai/v1"]
-  Rt -.-> V["vLLM / SGLang"]
-  Rt -.-> LL["客户 LiteLLM"]
+  A["Agent / Evaluator activity<br/>OpenAI SDK"] -->|"POST /v1/chat/completions"| L["LiteLLM"] --> M["模型"]
+  A <-->|"发送前登记，收到后保存回答"| J[("calls/<br/>调用日志")]
+  C["commit_result"] -->|"汇总后删除"| J
+  C -->|"结算"| B[("spend.json<br/>批次预算")]
 ```
 
-**北向契约（平台依赖的全部内容）：**
+**契约：**
 
-- **端点：**
-  - `POST {MODEL_GATEWAY_BASE_URL}/chat/completions`，OpenAI Chat Completions 格式；
-  - `GET /models`。
-- **使用的特性：**
-  - `messages`：含 `image_url`，图像用 data URI；
-  - `tools` 和 `tool_choice`；
-  - `response_format`：`json_object`；
-  - `max_tokens`；
-  - 响应中的 `usage`。
-- **配置：**
-  - `model` 字段只填别名：`annotator-vlm`、`judge-llm`。
-  - 认证：`MODEL_GATEWAY_API_KEY`，可选。PoC 集群内由 NetworkPolicy 限制来源；接 LiteLLM 时填其 virtual key（从 Secret 注入）。
-- **可选头：** `x-aap-run-id`，用于归因。不支持该头的网关会忽略，不影响功能。
-- **计量：** 平台的权威成本台账来自响应中的 `usage`，不依赖网关自带计量。
+- 端点：`{LITELLM_BASE_URL}/chat/completions` 和 `/models`。默认地址 `http://127.0.0.1:4000/v1`。
+- 使用的特性：`messages`（图像用 data URI）、`tools` 和 `tool_choice`、`response_format: json_object`、`max_tokens`、响应中的 `usage`。
+- `max_tokens` 含推理过程的 token。实测单次输出最多约 4,100，因此配方上限设为 8,192；抽检上限 4,096。
+- 请求头：`x-aap-run-id` 用于归因，`traceparent` 延续 trace。
 
-**南向后端（网关配置，示意）：**
+**故障处理。** 重试全部交给 Temporal，SDK 自身不重试。关键是区分“没送达”和“送达了但没有回答”：
 
-```yaml
-aliases:
-  annotator-vlm:
-    backend: azure_foundry            # 或 openai_compatible：同一代码路径，标签只说明上游，认证方式由 auth 决定
-    base_url: ${FOUNDRY_ENDPOINT}/openai/v1/
-    model: ${FOUNDRY_DEPLOYMENT}
-    auth: entra                       # DefaultAzureCredential, scope https://cognitiveservices.azure.com/.default
-    limits: {tpm: 4500000, rpm: 4500, max_concurrency: 256}
-    price_per_mtok: {input: 0.30, cached_input: 0.006, output: 1.20}
-budget_usd: ${MODEL_BUDGET_USD}
-```
+| 情况 | 处理 | 费用 |
+|---|---|---|
+| 连不上（拒绝连接、连接超时） | 退避重试，最长间隔 60 s，约 1 小时。不计入尝试次数 | 无 |
+| 429、5xx | 遵守 `Retry-After`，否则退避；送达的调用最多 8 次 | 无 |
+| 已送达但超时或断开，或 408、504 | 重试，同样计入 8 次 | 可能已计费，按单次上限记为 `unknown` |
+| 400、401、403、404、422 | 立即失败，不重试 | 无 |
+| 402 或 LiteLLM 报预算超限 | 批次暂停，任务放回队列 | 无 |
+| 回答已收到，但 worker 在上报前被杀 | 下一次尝试从调用日志取回同一个回答 | 不重复付费 |
 
-**行为：**
+- **调用日志：** 每个 activity 一个小文件，发送前登记，收到回答后保存。提交结果时把 `unknown` 汇总进台账，再删除日志。
+- **超时：** 客户端 225 s，activity 4 分钟，每 10 s 心跳一次。worker 被杀后 30 s 内由其他 worker 接手。
 
-- **限流：** token 感知的令牌桶，按估算的 prompt token 预扣，收到实际 `usage` 后校正；另有并发上限。
-- **429／5xx 处理：**
-  - 优先遵守 `Retry-After`（以及 `retry-after-ms`）；
-  - 否则用带抖动的指数退避，最多额外重试 3 次；
-  - 连接失败（请求未送达）同样重试；上游超时返回 504，网关不重发，因为上游可能已接受并计费。call_model activity 按 RetryPolicy 重试时，这次费用不在 `usage` 中，台账无法计入。
-- **超时：** 网关上游超时 180 s；平台客户端超时 225 s，留出在网关排队的时间；call_model activity 超时 4 分钟。
-- **预算闸门：** 每个请求先按估算的最大成本（估算 prompt token + `max_tokens`）预占预算，收到 `usage` 后按实际成本结算；已花费加在途预占将超过上限时返回 402。worker 将其转为 `BudgetExhausted`：该任务不计入 shard 的失败数、放回队列，所在 shard 和批次自动暂停，避免"静默烧钱"。台账中该任务暂记为 `failed`（错误类型 `BudgetExhausted`），恢复后从头重跑并覆盖这条记录；中断前已完成的模型调用会重做，这部分花费计入网关、不计入台账（E4 中约占 4%）。在网关侧调高 `MODEL_BUDGET_USD` 并重启网关（已花费额由 `GATEWAY_STATE_FILE` 保留）后，用 `aap resume` 恢复批次。
-- **可观测：**
-  - 每次请求一个 OTel span，带 `gen_ai.*` 属性；
-  - Prometheus 指标：tokens、延迟、429 次数、预算余额。
+**计费与预算：**
 
-**替换为 LiteLLM 的步骤：**
-
-1. 在 LiteLLM 中配置同名别名（`model_list`）。后端可以是客户自托管模型，也可以是 Azure：用 `azure/<deployment>` provider，并设置 `enable_azure_ad_token_refresh: true`，由 DefaultAzureCredential 取 Entra token，无需 key。PoC 已实测 Foundry 资源的 deployments 路径（`/openai/deployments/{name}/chat/completions`）可用。
-2. 将平台的 `MODEL_GATEWAY_BASE_URL` 指向 LiteLLM，`MODEL_GATEWAY_API_KEY` 改为 LiteLLM virtual key。
-3. 全局限流和预算改由 LiteLLM 管理；平台台账照常从 `usage` 计费。
-
-PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按摘要（digest）引用，部署前用 cosign 验签（见 ADR-4 的供应链说明）。另一个可选网关是 agentgateway，它原生支持以托管身份访问 Foundry。
-
-**为什么不在 PoC 直接用 LiteLLM：**
-
-- 需求明确要求"设计接口程序以便未来替换"，自带薄网关正是这个接口的参考实现，便于审计（约数百行）。
-- 可以避免在实验环境引入未审计的大型依赖。
+- 费用 = `usage` × `AAP_PRICE_PER_MTOK`，记入台账，是平台的权威成本。
+- 任务开始前按配方上限预留（步数、输入和输出 token、一次抽检），提交时按实际结算。已花费加预留不会超过批次预算，已经开始的任务也不会中途被截断。
+- 余额不够时先等在途任务结算；仍然不够就暂停批次，用 `aap resume --budget` 或工作台恢复。
+- 预算不影响任务的身份：同一片段在不同预算的批次里仍会去重复用。
 
 ### 5.5 独立评估与人工复核
 
@@ -708,12 +675,14 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
 | L0 结构 | JSON schema；字段枚举；时间在 bag 范围内 | 带错误信息的修复轮（agent 内，最多 1 次） |
 | L1 证据 | 每条结论至少一个证据；引用的帧／BEV 必须在本次轨迹中被工具真实取回并附给模型（帧引用须带 camera，时间戳精确匹配） | REVIEW |
 | L2 规则 | 与信号的一致性，例如：`hard_brake` 要求最小纵向加速度低于阈值；`stationary` 要求速度接近 0 | RETRY（附反馈）一次，仍不一致则 REVIEW；规则所需信号在 bag 中缺失时直接 REVIEW |
-| L3 LLM judge | 抽样：把结论和证据图（帧与 BEV）交给 `judge-llm` 判断"是否被证据支持" | 不支持则 REVIEW；没有可交给 judge 的证据图时不调用，直接 REVIEW |
+| L3 LLM judge | 抽样：把结论和证据图（帧与 BEV）交给配方的 `judge_alias` 判断"是否被证据支持" | 不支持则 REVIEW；没有可交给 judge 的证据图时不调用，直接 REVIEW |
 
 **人工复核：**
 
 - PoC 采用事后复核：转为 REVIEW 的任务默认直接以 `needs_review` 状态提交，不占用 bag 窗口、不阻塞批次。`aap submit --review-wait-s` 可让 `BagWorkflow` 先等待 `review_decision` signal，超时后同样以 `needs_review` 提交；等待期间该任务占用一个窗口名额。
 - `aap review` 对等待中的任务发 signal；对已提交的任务直接更新台账中的复核结论，之后用 `aap export` 重导出批次，Iceberg 表随之更新。之后可对接 Label Studio、CVAT 或 FiftyOne。
+
+- **局限：** 评估检查证据是否真实、是否与信号一致，不保证结论正确。标注和抽检目前用同一个模型，抽检的独立性有限；有第二个模型时，改配方的 `judge_alias` 即可。
 
 ### 5.6 结果交付
 
@@ -738,7 +707,7 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
   - recipe_version、trace_id。
 - **Trace（OpenTelemetry）：**
   - 每次 `BagWorkflow` 运行一条 trace。trace id 由 workflow id 和 run id 确定性导出，各 activity（图节点、评估、提交）共享同一 trace，无需经事件历史传递上下文；台账记录 `trace_id`。
-  - span 覆盖 activity、工具调用（在 worker 侧记录）和网关请求（经 `traceparent` 头延续，带 `gen_ai.*` 属性）。
+  - span 覆盖 activity、工具调用（在 worker 侧记录）；模型请求带 `traceparent` 头，LiteLLM 开启 OpenTelemetry 时会接上同一条 trace。
   - 设置 `OTEL_EXPORTER_OTLP_ENDPOINT` 后导出，可接 Langfuse 或任意 OTLP 后端；PoC 未部署 Langfuse。
   - 功能实验全量采集；规模实验抽样采集。图像以 URI 引用，不内联 base64。
 - **关键看板指标：**
@@ -753,19 +722,43 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
 ### 5.8 安全与合规
 
 - **认证：**
-  - 平台内无长期密钥。对象存储和 Foundry 都使用 Workload Identity 取得 Entra token。
+  - 对象存储使用 Workload Identity。唯一的长期密钥是 LiteLLM 的 key，存在 Kubernetes Secret 中，只注入 agent 和 eval worker。
   - 存储账户禁用共享密钥。
-  - 网关的 Foundry 身份只有推理角色。
-  - 每个组件使用独立的 ServiceAccount：agent／eval worker 只读存储，tools、io worker 和数据准备可写；只有 io worker 持有 PostgreSQL 凭据，Temporal 使用独立的数据库角色（[deploy/README.md](../deploy/README.md) §2、§4）。第二轮 PoC 已在集群上核对（[poc-report.md](poc-report.md) §10）。
+  - 上游模型的凭据只存在于 LiteLLM。
+  - 每个组件使用独立的 ServiceAccount：agent／eval worker 只读存储（另可写 `calls/`），tools、io worker 和数据准备可写；只有 io worker 持有 PostgreSQL 凭据，Temporal 使用独立的数据库角色（[deploy/README.md](../deploy/README.md) §2、§4）。第二轮 PoC 已在集群上核对（[poc-report.md](poc-report.md) §10）。
   - 不用 Workload Identity 的 Pod 仍可经 IMDS 取得节点 kubelet 身份的 token，所以 kubelet 身份不授予数据面权限；生产可评估 AKS 的 IMDS 访问限制（预览，deploy/README.md §2）。
 - **网络：**
   - API Server 设授权 IP 白名单；
   - 管理 UI 仅允许 port-forward；
-  - NetworkPolicy 按 Pod 限定访问：网关只接受 agent／eval worker，bag-tools 只接受 agent worker，PostgreSQL 只接受 io worker、Temporal 和 CNPG（[deploy/k8s/networkpolicy.yaml](../deploy/k8s/networkpolicy.yaml)，第二轮 PoC 已在集群上核对）；
+  - NetworkPolicy 按 Pod 限定访问：bag-tools 只接受 agent worker，PostgreSQL 只接受 io worker、Temporal 和 CNPG（[deploy/k8s/networkpolicy.yaml](../deploy/k8s/networkpolicy.yaml)，第二轮 PoC 已在集群上核对）；
   - 容器以非 root 运行；除 RayJob（Ray 需写 `/tmp` 会话文件）外，根文件系统只读。
 - **代码执行：** 工具只读，模型不执行任意代码。后续引入代码工具时，必须放进 gVisor／Kata 沙箱，只读挂载对应 bag 切片。
 - **数据：** PoC 只用公开数据集，遵守其许可证（见 §7.1）；生产数据需先做驻留评估和脱敏（人脸、车牌）。
 - **供应链：** 依赖锁版本，镜像按摘要引用；LiteLLM 等高风险依赖校验哈希，镜像用 cosign 验签。
+
+### 5.9 工作台与人工介入
+
+实现见 [src/aap/web.py](../src/aap/web.py) 和 [src/aap/static](../src/aap/static/)，操作说明见[使用手册](user-guide.md)。
+
+**进展从哪来。** 工作台不另存进度。批次进度来自 `BatchWorkflow`，每个在途任务的细节来自 `BagWorkflow` 的查询 `live`，模型重试的原因来自 Temporal 的待执行 activity 信息。页面每 2 秒轮询一次。没有 worker 能回答查询时，任务显示为“没有 worker 响应”，不会显示过时的进度。
+
+**人能做什么：**
+
+| 操作 | 何时可用 | 效果 |
+|---|---|---|
+| 检查点（`hold`） | 提交批次时指定片段 | 取完初始画面后停下，还没有调用模型 |
+| 暂停 | 任务运行中 | 在下一次模型调用之前停下。正在进行的调用会完成 |
+| 指令（`hint`） | 停下、运行中或等待复核时 | 作为用户消息交给模型。等待复核时会退回重做 |
+| 接手 | 停下或等待复核时 | 人用表单提交结论，任务到此结束，不再调用模型 |
+| 继续 | 停下时 | 不干预 |
+
+**规则：**
+
+- 每次操作都是带 `operation_id` 的 signal，重复发送只生效一次。操作人、时间和内容进入台账。
+- 停下的任务最多等 1 小时，之后自动继续，不会永久卡住批次。等待期间占用一个并发名额。
+- 有人介入过的任务若没有通过评估，不会自动重试，而是交回给人。
+- 人提交的结论同样要通过证据核对。人可以引用 agent 没看过的画面，平台会当场取回并标记为“复核人引用”。
+- 表单由配方的输出 schema 生成，新配方不需要改前端。
 
 ---
 
@@ -783,7 +776,7 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
 
 - `detail` 参数对 token 数无影响。
 - 单请求可携带多图，实测 12 张可用。
-- 模型能正确识别图像内容。注意：模型目录写的输入模态是"仅文本"，与实测不符，以实测为准。网关启动时的能力探测尚未实现（§8）。
+- 模型能正确识别图像内容。注意：模型目录写的输入模态是"仅文本"，与实测不符，以实测为准。可用 `examples/release_check.py --live` 探测（§8）。
 
 **单 bag 估算（PoC 将以实测替换）：**
 
@@ -921,6 +914,8 @@ PoC 会对第 1–2 步做一次实测替换（实验 E6）。LiteLLM 镜像按�
 
 ### 7.7 实施中的设计差异
 
+> §7 是 PoC（v0.1–v0.3）的计划与记录，其中的网关、隧道和 mock 后端已在 v0.4 移除（§7.9）。
+
 PoC 按本设计实施，下表列出与 v0.1 文字不一致或 v0.1 未写明之处。实验数据见 [poc-report.md](poc-report.md)。
 
 | 项 | v0.1 | PoC 实施 | 原因与影响 |
@@ -935,7 +930,7 @@ PoC 按本设计实施，下表列出与 v0.1 文字不一致或 v0.1 未写明�
 | 数据准备 | — | comma2k19 的 HEVC 在准备阶段解码为 JPEG 写入 MCAP；A2D2 LiDAR 点按 `cams_lidars.json` 从相机视图坐标转换到车辆坐标系 | 工具读取时无需解码视频，BEV 统一为车辆坐标 |
 | 依赖版本 | — | PostgreSQL 18.7（CNPG operator 1.30.2）；镜像需要 `ray[data,default]` | 缺 `default` extra 时 KubeRay RayJob 的 head 不会 Ready |
 | 故障注入 | — | mock 网关支持 `error_rate`，按比例返回 429 | E3 中用于验证 activity 重试 |
-| LiteLLM | `enable_azure_ad_token_refresh` | 另需 master key（没有 master key 拒绝启动）；`AZURE_CREDENTIAL` 选择凭据类型；`api_version: v1` 可用 | 见 [deploy/gateway/litellm.yaml](../deploy/gateway/litellm.yaml) |
+| LiteLLM | `enable_azure_ad_token_refresh` | 另需 master key（没有 master key 拒绝启动）；`AZURE_CREDENTIAL` 选择凭据类型；`api_version: v1` 可用 | 实验 E6 使用，配置文件已随网关移除 |
 
 ### 7.8 代码审查后的修订（v0.3）
 
@@ -950,13 +945,23 @@ PoC 实验之后，按代码审查修订了实现和本文相应章节。2026-12
 - recipe 的输出 schema 只需遵守少量约定，L2 规则新增 `delta_ge`；scene-event-tagging 升至 0.1.1（§5.3）。
 - K8s：按组件拆分身份与 ServiceAccount、Temporal 独立数据库角色、NetworkPolicy、非 root 与只读根文件系统（§5.8）。第二轮 PoC 在集群上核对了身份、数据库权限、securityContext 与网络策略。
 
+### 7.9 LiteLLM 与人机协同（v0.4，2026-12-29）
+
+- 移除自建网关、mock 后端、反向隧道和模型侧的 Entra 认证，worker 直接访问 LiteLLM（ADR-4、§5.4）。对象存储的 Workload Identity 和工作台的 OIDC 登录保留。
+- 修复一个回归：此前网关中断会让在途任务直接失败（`UsageUnknown`）。现在没送达的调用会等待并重试，已收到的回答在 worker 被杀后可以找回。回归测试在 `tests/test_llm.py` 和 `tests/test_recovery.py`。
+- 预算从“每次请求预占”改为“每个任务开始前预留”，并从任务身份中去掉。
+- 新增工作台的实时进展与人工介入（§5.9）。演示脚本 `examples/demo_human.py`，测试 `tests/test_human.py`。
+- 配方升级：scene-event-tagging 0.3.0，traffic-analysis 1.1.0。
+- **验证范围：** 本机全套测试；本机 LiteLLM 上用合成数据做端到端和浏览器检查。Kubernetes 清单只检查了语法，没有在集群上部署；§7 和 poc-report 的吞吐与故障注入数据来自旧架构，没有重跑。
+- **升级注意：** 新的 `BagWorkflow` 不能回放旧代码的历史。先等在途批次结束，再替换全部 worker。
+
 ---
 
 ## 8. 风险与未决事项
 
 | 风险／未决 | 影响 | 应对 |
 |---|---|---|
-| 模型能力文档与实测不一致（图像输入） | 后续模型版本可能改变行为 | 网关启动时做能力探测；recipe 声明所需能力（均未实现） |
+| 模型能力文档与实测不一致（图像输入） | 后续模型版本可能改变行为 | 发布前用 `examples/release_check.py --live` 探测图片、工具和 JSON 能力 |
 | 自报置信度不可靠 | 自动接受率失真 | 独立评估器 + golden set 校准（生产阶段） |
 | Temporal 单 workflow 历史上限 | 批次过大时失败 | 三级分层 + continue-as-new；E5 实测 |
 | PostgreSQL 一库多用 | 大规模下相互争抢 | 生产拆分 Temporal 专用集群；numHistoryShards 预先规划 |
@@ -966,7 +971,9 @@ PoC 实验之后，按代码审查修订了实现和本文相应章节。2026-12
 | temporalio-langgraph 1.0.0 发布不足一个月 | 可能遇到未知缺陷或行为变化 | E3 专门验证崩溃回放与幂等；保留"整图单 activity + PostgreSQL checkpointer"回退方案（ADR-2） |
 | Langfuse Helm chart 为社区维护；Azure Blob 只支持账户密钥 | 运维与安全策略冲突 | PoC 用集群内 SeaweedFS（S3）；生产评估 ClickHouse Cloud 托管版或自行维护 chart |
 | ~~pyiceberg 对 ADLS Workload Identity 的支持未核实~~ | 已解决 | PoC 实测可直接使用 Workload Identity（§5.6） |
-| 模型 activity 无心跳，`start_to_close` 为 4 分钟（PoC 实测发现） | worker 被硬杀时，在途模型调用要等满超时才重试，拉长长尾耗时 | 生产给模型 activity 加心跳（流式响应时逐块心跳）或缩短超时 |
+| ~~模型 activity 无心跳，worker 被硬杀后要等满 4 分钟~~ | 已解决 | 每 10 s 心跳、30 s 超时（§5.4），由 `tests/test_recovery.py` 用真实的 SIGKILL 验证 |
+| 单独标注时结论可能错误但仍通过评估（2026-12-29 小样本：5 次运行中 2 次变道结论有误且被自动放行） | 错误标签进入训练数据 | 对重要片段设检查点或抽查；用独立模型抽检；建立 golden set |
+| 标注和抽检用同一个模型 | 抽检独立性有限 | 有第二个模型时改 `judge_alias` |
 | 跨批次去重依赖 Temporal workflow ID 保留期（PoC 实测发现） | 保留期过后重新提交同一任务会重跑并产生模型费用；台账仍只有一行 | 生产在 shard 启动 bag 前先查台账，或拉长保留期 |
 | Temporal 存储随保留期内任务数线性增长（PoC 实测发现） | 真实任务约 120 KB／个，其中 PostgreSQL visibility 索引约 27 KB；单 5M TPM 部署、3 天保留期约 95 GB | 按"保留期 × 吞吐 × 约 120 KB"规划磁盘并监控；更大规模时 visibility 改用 Elasticsearch（[poc-report.md](poc-report.md) 发现 14） |
 | 公开数据集许可证（A2D2 为 CC BY-ND） | 合规 | 仓库不含数据和逐 bag 标注，只含下载／转换脚本和聚合指标；对外展示 A2D2 演绎结果前需法务确认（§7.1） |
@@ -976,7 +983,7 @@ PoC 实验之后，按代码审查修订了实现和本文相应章节。2026-12
 ## 9. PoC 之后的路线
 
 1. **数据：** 接入客户真实 bag 格式（ROS1／ROS2），扩展预处理；结合规则漏斗筛选进入 agent 的 bag。
-2. **模型：** 用 Kueue／Volcano 管理 GPU 队列，以 vLLM 自托管粗筛 VLM；通过网关做多模型路由（粗筛 → 深挖）。
+2. **模型：** 用 Kueue／Volcano 管理 GPU 队列，以 vLLM 自托管粗筛 VLM；通过 LiteLLM 做多模型路由（粗筛 → 深挖）。
 3. **工具：** 增加代码执行工具（agent-sandbox + gVisor／Kata）；接入感知模型输出、地图和高精定位。
 4. **质量：** 建立 golden set、回归评估门禁和灰度发布；接入人工复核工具。
 5. **治理：** 建设 Agent Registry（recipe 审批、版本发布、工具权限）；接入 OIDC 与策略引擎。
@@ -1020,7 +1027,7 @@ PoC 实验之后，按代码审查修订了实现和本文相应章节。2026-12
 - [MCAP](https://github.com/foxglove/mcap)、[mcap-ros2-support](https://pypi.org/project/mcap-ros2-support/)、[rosbags rosbag2](https://ternaris.gitlab.io/rosbags/topics/rosbag2.html)
 - [Kueue v0.21.0](https://github.com/kubernetes-sigs/kueue/releases/tag/v0.21.0)、[Volcano](https://github.com/volcano-sh/volcano)、[agent-sandbox](https://github.com/kubernetes-sigs/agent-sandbox)
 
-**模型网关与供应链**
+**模型代理与供应链**
 
 - [LiteLLM Azure provider](https://docs.litellm.ai/docs/providers/azure)
 - [LiteLLM 2026-03 安全更新](https://docs.litellm.ai/blog/security-update-march-2026)、[LiteLLM 2026-10 安全事件](https://docs.litellm.ai/blog/security-incident-oct-21-2026)、[PyPI 事件报告](https://blog.pypi.org/posts/2026-04-02-incident-report-litellm-telnyx-supply-chain-attack/)、[Datadog 分析](https://securitylabs.datadoghq.com/articles/litellm-compromised-pypi-docker/)

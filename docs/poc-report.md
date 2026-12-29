@@ -4,6 +4,7 @@
 > 对应设计：[design.md](design.md) §7（实验计划）与 §7.7（实施中的设计差异）
 > 本报告只验证技术可行性，不评价标注准确率。报告只含聚合指标，不含任何逐 bag 标注、帧或由 A2D2 派生的数据。
 > §0–§9 使用 2026-12-04 的代码。按代码审查修订之后（[design.md](design.md) §7.8），2026-12-07 用修订后的代码在云上重跑了 E1–E6，结果见 §10。
+> 报告中的自建网关、反向隧道和 mock 后端已在 v0.4 移除（[design.md](design.md) §7.9），相关命令和文件不再存在；吞吐与故障注入数据没有在新架构上重跑。
 
 ## 0. 结论
 
@@ -259,7 +260,7 @@ E3 中被杀的 mock 网关会清零自身计数，无法精确核对"已完成�
 
 **设置：**
 
-- LiteLLM proxy 使用 [deploy/gateway/litellm.yaml](../deploy/gateway/litellm.yaml)，同样跑在开发机上，以 Entra ID 访问 Foundry。
+- LiteLLM proxy 使用 deploy/gateway/litellm.yaml，同样跑在开发机上，以 Entra ID 访问 Foundry。
 - 别名与限额和自带网关相同；按 master key 鉴权。
 - 切换只改了隧道指向：集群内 Service `model-gateway:8000` 从自带网关改指 LiteLLM，效果等同于修改 `MODEL_GATEWAY_BASE_URL`。
 - 代码、镜像、worker 进程都没有变化。worker 早已从 Secret 读入 `MODEL_GATEWAY_API_KEY`，自带网关不校验这个 key。
@@ -685,7 +686,7 @@ E3 的规模（612 个任务）与第一轮相同。v0.3 下单个 mock 任务�
    - 建议：设预算上限时留出这部分余量；成本核对以网关计数或上游账单为准（design.md §5.4）。
 9. **R2-9 LiteLLM 无法计算这个部署的费用（已修复）。**
    - 现象：LiteLLM 识别不了 Azure 部署对应的模型，算不出每次调用的费用；它的 budget 功能依赖这个费用。
-   - 修复：在 [deploy/gateway/litellm.yaml](../deploy/gateway/litellm.yaml) 中为两个别名配置每 token 单价，与自带网关一致。
+   - 修复：在 deploy/gateway/litellm.yaml 中为两个别名配置每 token 单价，与自带网关一致。
    - 复验：同一个 10 个输入 token、2 个输出 token 的请求：
      - 原配置下，响应没有 `x-litellm-response-cost`；
      - 新配置下为 $0.0000054，即 10 × $0.30／M + 2 × $1.20／M。
